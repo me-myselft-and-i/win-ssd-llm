@@ -131,8 +131,9 @@ cargo build --release --features cuda
 - **Build:** needs no CUDA Toolkit. The CUDA driver and NVRTC are loaded at runtime, and a binary built this way still runs on the CPU on machines without an NVIDIA GPU.
 - **Run:** needs an NVIDIA driver with CUDA 13 support (R580 or newer) and [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) 13.x, which provides NVRTC to compile the kernels to native code for your GPU at startup. The toolkit may be newer than the driver. `CUDA_PATH`'s `bin` folders are searched automatically.
 - **What runs on the GPU:** the large matrix-vector products: the Q/K/V and attention output projections, the SwiGLU feed-forward and the vocabulary projection. Norms, RoPE and attention scores stay on the CPU, where they're cheaper than a PCIe round trip.
-- **VRAM:** Q4_0, Q8_0, Q4_K, Q5_K and Q6_K weights are kept in VRAM in their original quantized form and decoded inside the matmul kernels, so a 4.4 GB Mistral 7B Q4_K_M file takes about 4.4 GB of VRAM. Other types are converted to fp16. A layer runs on the GPU only when all seven of its weight matrices fit; layers that don't fit run on the CPU. Windows' "Shared GPU memory" is not used: it is system RAM read over PCIe, which is slower than the CPU reading it directly.
-- **Whole tokens on the GPU:** when every layer of a dense Llama-style model fits in VRAM, each generated token runs through all layers there, including RMSNorm, RoPE and attention over a VRAM copy of the KV cache, with one copy to the GPU and one back per token. The KV copy grows as the context does and needs `n_layers × 2 × kv_dim × 4` bytes per token (256 KB for Mistral 7B); if it doesn't fit, or not every layer does, decoding uses the per-layer path.
+- **VRAM:** Q4_0, Q8_0, Q4_K, Q5_K and Q6_K weights are kept in VRAM in their original quantized form and decoded inside the matmul kernels, so a 4.4 GB Mistral 7B Q4_K_M file takes about 4.4 GB of VRAM. Other types are converted to fp16. Windows' "Shared GPU memory" is not used: it is system RAM read over PCIe, which is slower than the CPU reading it directly.
+- **GPU/CPU layer split:** when the model is loaded, its layers are put in VRAM in order until the next one doesn't fit. Those first layers run on the GPU and the rest on the CPU, which reads their quantized weights straight from the memory-mapped file. `--gpu-layers N` (or `SSD_LLM_GPU_LAYERS=N`) runs at most the first N layers on the GPU, like llama.cpp's `-ngl`; `--gpu-layers 0` runs everything on the CPU. The split is printed at startup, e.g. `GPU/CPU split: layers 0..16 on the GPU (as many as fit), 16 on the CPU`.
+- **Whole tokens on the GPU:** for a dense Llama-style model, each generated token runs through all of its GPU layers in one go, including RMSNorm, RoPE and attention over a VRAM copy of those layers' KV cache, with one copy to the GPU and one back per token; then it continues through the CPU layers. The KV copy grows as the context does and needs `n_gpu_layers × 2 × kv_dim × 4` bytes per token (256 KB for all of Mistral 7B); if it doesn't fit, the GPU layers run one at a time with attention on the CPU.
 - At startup, `ssd-llm` prints `✓ CUDA GPU acceleration active: <GPU> …`, or the reason it fell back to the CPU.
 
 | Environment variable | Effect |
@@ -140,6 +141,7 @@ cargo build --release --features cuda
 | `SSD_LLM_NO_CUDA=1` | Turn the CUDA backend off |
 | `SSD_LLM_CUDA_DEVICE=N` | Use GPU number N (default 0) |
 | `SSD_LLM_CUDA_VRAM_MB=N` | Limit the VRAM weight cache to N MiB (default: free VRAM minus 1 GiB) |
+| `SSD_LLM_GPU_LAYERS=N` | Run at most the first N layers on the GPU (`--gpu-layers` overrides it) |
 
 ### Qwen3-Next models (Qwen3-Coder-Next)
 
@@ -153,7 +155,7 @@ ssd-llm chat models/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf
 
 - The prompt is wrapped in the ChatML template unless it already contains `<|im_start|>`. `chat` keeps the conversation state between turns, so earlier turns are not reprocessed.
 - The model is 80B parameters with 3B active per token (512 experts, 10 used per token). Only the experts a token selects are read, straight from the memory-mapped files. Run it from an SSD, and with enough RAM for the OS to keep the files cached (about 48 GB for Q4_K_M) if you want speed after the first few tokens.
-- With the CUDA backend, the attention and DeltaNet projections, dense feed-forwards and the output head run on the GPU when their weights are Q4_0, Q8_0, Q4_K, Q5_K or Q6_K and fit in VRAM; the experts, the recurrent state updates and attention itself stay on the CPU. Q4_K and Q6_K weights use AVX2 kernels on the CPU when it has AVX2 and FMA. `--memory-budget` and the layer cache don't apply.
+- With the CUDA backend, the attention and DeltaNet projections, dense feed-forwards and the output head run on the GPU when their weights are Q4_0, Q8_0, Q4_K, Q5_K or Q6_K; the experts, the recurrent state updates and attention itself stay on the CPU. Layers get the GPU in order, as many as fit in VRAM or the `--gpu-layers` limit allows, and the split is printed when the model loads. Q4_K and Q6_K weights use AVX2 kernels on the CPU when it has AVX2 and FMA. `--memory-budget` and the layer cache don't apply.
 - `serve` answers `/api/generate`, `/api/chat` and `/v1/chat/completions` with the ChatML template. It keeps the model state after recent prompts and replies (up to 2 GiB), so when a chat client resends the conversation with a new message, only the new part is processed. The recurrent layers can't be rewound, so this works when the earlier messages are unchanged; editing an older message processes the conversation again. Requests that run the model take turns; the others (`/api/tags`, `/api/ps`, `/health`, ...) are answered right away.
 - Not supported yet for this architecture: embeddings, speculative decoding, LoRA and grammars.
 
@@ -337,7 +339,7 @@ postman collection run postman/ssd-llm.postman_collection.json --env-var "baseUr
 Traditional LLM inference loads the entire model into RAM. **ssd-llm** takes a different approach:
 
 1. **GGUF Parser** reads model metadata and tensor offsets without loading data
-2. **mmap Loader** memory-maps the model file — the OS handles page faults
+2. **mmap Loader** memory-maps the model file — the OS handles page faults. Dense Llama-style layers are computed straight from their quantized weights in the mapped file, so RAM use stays near the file size (Mistral 7B Q4_K_M: about 4.5 GB, mostly the OS file cache, instead of about 29 GB of decoded f32 weights). MoE models, LoRA adapters and Metal still decode layers to f32 into the layer cache that `--memory-budget` sizes.
 3. **Predictive Prefetcher** issues `madvise(MADV_WILLNEED)` for the next layer while the current one computes
 4. **LRU Cache** keeps hot layers (embeddings, output weights) pinned in memory
 5. **Eviction** calls `madvise(MADV_DONTNEED)` on completed layers to free page cache

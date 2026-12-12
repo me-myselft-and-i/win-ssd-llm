@@ -31,6 +31,11 @@ use tracing::info;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+
+    /// Run at most the first N layers on the GPU and the rest on the CPU
+    /// (default: as many as fit in VRAM). 0 runs everything on the CPU.
+    #[arg(long, global = true, value_name = "N")]
+    gpu_layers: Option<usize>,
 }
 
 #[derive(Subcommand)]
@@ -454,6 +459,9 @@ fn resolve_model(model: &mut PathBuf) -> Result<Option<String>> {
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let mut cli = Cli::parse();
+    if let Some(n) = cli.gpu_layers {
+        cuda::set_gpu_layer_limit(n);
+    }
 
     // A model may be given by its Ollama name; find the file Ollama keeps.
     let ollama_name = match &mut cli.command {

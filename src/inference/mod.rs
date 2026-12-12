@@ -19,6 +19,7 @@ pub mod output_head;
 pub mod paged_attention;
 pub mod perplexity;
 pub mod prompt_cache;
+pub mod qmatmul;
 pub mod quantized_kv_cache;
 pub mod qwen3next;
 pub mod qwen4exp;

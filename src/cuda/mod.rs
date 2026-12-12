@@ -6,11 +6,11 @@
 //!
 //! What runs on the GPU: the large matrix-vector products that dominate decode
 //! time (Q/K/V, attention output and SwiGLU FFN projections, and the
-//! vocabulary projection). When every layer of a dense model fits in VRAM, a
-//! decoded token runs through all of them on the GPU in one round trip
+//! vocabulary projection). A model's first layers, as many as fit in VRAM (or
+//! the `--gpu-layers` limit), run there; the rest run on the CPU. For a dense
+//! model a decoded token goes through all of its GPU layers in one round trip
 //! ([`CudaGpu::decode_token`]), with norms, RoPE and attention there too over
-//! a VRAM copy of the KV cache. Otherwise those small steps run on the CPU
-//! between per-layer GPU calls.
+//! a VRAM copy of the KV cache.
 //!
 //! Weights live in VRAM in a budgeted cache (see `cache.rs`): either as fp16
 //! (the `*_f32` entry points, given decoded weights), or in their original
@@ -23,10 +23,31 @@
 //! - `SSD_LLM_NO_CUDA=1`      disable the backend
 //! - `SSD_LLM_CUDA_DEVICE=N`  device ordinal (default 0)
 //! - `SSD_LLM_CUDA_VRAM_MB=N` weight-cache budget (default: free VRAM − 1 GiB)
+//! - `SSD_LLM_GPU_LAYERS=N`   run at most the first N layers on the GPU (the
+//!   `--gpu-layers` option overrides it)
 
 pub mod cache;
 
 use crate::model::gguf::GgmlType;
+use std::sync::OnceLock;
+
+static GPU_LAYER_LIMIT: OnceLock<usize> = OnceLock::new();
+
+/// Run at most the first `n` layers of a model on the GPU (`--gpu-layers`).
+/// Only the first call has an effect.
+pub fn set_gpu_layer_limit(n: usize) {
+    let _ = GPU_LAYER_LIMIT.set(n);
+}
+
+/// The most leading layers to run on the GPU: `--gpu-layers`, else
+/// `SSD_LLM_GPU_LAYERS`, else no limit (`None`: as many as fit).
+pub fn gpu_layer_limit() -> Option<usize> {
+    GPU_LAYER_LIMIT.get().copied().or_else(|| {
+        std::env::var("SSD_LLM_GPU_LAYERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
 
 /// A weight matrix exactly as stored in a GGUF file (usually quantized):
 /// `rows` outputs × `cols` inputs, rows stored one after another.
@@ -116,8 +137,6 @@ pub const MIN_GPU_ELEMENTS: usize = 1 << 16;
 
 #[cfg(feature = "cuda")]
 mod backend;
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) use backend::random_quant_matrix;
 #[cfg(feature = "cuda")]
 pub use backend::{CudaGpu, GpuKv};
 

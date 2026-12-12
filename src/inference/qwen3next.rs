@@ -16,14 +16,14 @@
 //! `src/models/qwen3next.cpp` and Hugging Face's `modeling_qwen3_next.py`.
 
 use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
+use crate::inference::qmatmul::{matmul_many, matvec_many, project_cpu, QMat};
 use crate::inference::qwen4exp::{
     HyperMix, IndexState, Indexer, IndexerShape, NgramHash, Ple, PleState, Rope, Streams,
 };
 use crate::inference::sampler::Sampler;
 use crate::metal::compute::dot_f32_lanes as dot;
-use crate::model::dequant::{dequantize, dequantize_into, row_bytes};
-use crate::model::gguf::{GgmlType, GgufFile, MetadataValue};
-use crate::model::qdot;
+use crate::model::dequant::{dequantize, dequantize_into};
+use crate::model::gguf::{GgufFile, MetadataValue};
 use crate::model::split_gguf::{SplitModel, TensorRef};
 use crate::parallel::{par_rows, par_rows_by};
 use anyhow::{bail, ensure, Context, Result};
@@ -42,10 +42,6 @@ pub fn supports_arch(arch: &str) -> bool {
 
 /// Prompt tokens processed together by `prefill`; bounds its memory use.
 const PREFILL_CHUNK: usize = 256;
-
-/// Up to this many inputs per matrix, rows are dotted straight from the
-/// quantized data instead of being decoded once and reused.
-const FUSED_MAX_INPUTS: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -283,40 +279,6 @@ impl Config {
     }
 }
 
-/// A row-major quantized matrix borrowed from the model file.
-#[derive(Clone, Copy)]
-pub(super) struct QMat<'a> {
-    pub data: &'a [u8],
-    pub dtype: GgmlType,
-    pub rows: usize,
-    pub cols: usize,
-}
-
-impl<'a> QMat<'a> {
-    pub fn row_bytes(&self) -> usize {
-        row_bytes(self.dtype, self.cols)
-    }
-
-    fn gpu(self) -> crate::cuda::QMatrix<'a> {
-        crate::cuda::QMatrix {
-            data: &self.data[..self.rows * self.row_bytes()],
-            dtype: self.dtype,
-            rows: self.rows,
-            cols: self.cols,
-        }
-    }
-
-    /// Rows `first..first + n`, e.g. one expert of a packed expert tensor.
-    fn rows(&self, first: usize, n: usize) -> QMat<'a> {
-        let rb = self.row_bytes();
-        QMat {
-            data: &self.data[first * rb..(first + n) * rb],
-            rows: n,
-            ..*self
-        }
-    }
-}
-
 /// How a DeltaNet layer projects its input to q, k, v and the output gate z.
 enum Qkvz<'a> {
     /// One `ssm_in` matrix whose output is interleaved per key-head group as
@@ -345,6 +307,8 @@ struct DeltaNet<'a> {
     a: Vec<f32>,
     norm: Vec<f32>,
     out: QMat<'a>,
+    /// Whether its projections run on the GPU (see [`plan_gpu_layers`]).
+    gpu: bool,
 }
 
 impl<'a> DeltaNet<'a> {
@@ -374,6 +338,8 @@ struct Attention<'a> {
     k_norm: Vec<f32>,
     /// QSA's token indexer, when the model has sparse attention.
     indexer: Option<Indexer<'a>>,
+    /// Whether its projections run on the GPU (see [`plan_gpu_layers`]).
+    gpu: bool,
 }
 
 enum Mixer<'a> {
@@ -408,12 +374,14 @@ struct Dense<'a> {
     gate: QMat<'a>,
     up: QMat<'a>,
     down: QMat<'a>,
+    /// Whether it runs on the GPU (see [`plan_gpu_layers`]).
+    gpu: bool,
 }
 
 impl Dense<'_> {
     /// The output for `n` inputs `h` (n × n_embd).
     fn forward(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
-        if let Some(gpu) = gpu_for(&[self.gate, self.up, self.down]) {
+        if let Some(gpu) = gpu_for(&[self.gate, self.up, self.down]).filter(|_| self.gpu) {
             let [gate, up, down] = [self.gate, self.up, self.down].map(QMat::gpu);
             if let Some(y) = gpu.ffn_q(&gate, &up, &down, h, n) {
                 return Ok(y);
@@ -445,6 +413,61 @@ struct Layer<'a> {
     post_norm: Norm<'a>,
     mixer: Mixer<'a>,
     ffn: Ffn<'a>,
+}
+
+impl<'a> Layer<'a> {
+    /// The matrices that run on the GPU when the layer is planned there:
+    /// the mixer's projections and a dense feed-forward. Experts, and the
+    /// router and shared expert next to them, stay on the CPU.
+    fn gpu_matrices(&self) -> Vec<QMat<'a>> {
+        let mut ms = match &self.mixer {
+            Mixer::Attention(a) => vec![a.wq, a.wk, a.wv, a.wo],
+            Mixer::DeltaNet(d) => {
+                let mut ms = d.projections();
+                ms.push(d.out);
+                ms
+            }
+        };
+        if let Ffn::Dense(d) = &self.ffn {
+            ms.extend([d.gate, d.up, d.down]);
+        }
+        ms
+    }
+
+    fn set_gpu(&mut self, gpu: bool) {
+        match &mut self.mixer {
+            Mixer::Attention(a) => a.gpu = gpu,
+            Mixer::DeltaNet(d) => d.gpu = gpu,
+        }
+        if let Ffn::Dense(d) = &mut self.ffn {
+            d.gpu = gpu;
+        }
+    }
+}
+
+/// Plan which layers run on the GPU: the first ones, made resident in VRAM
+/// in order until one doesn't fit or the `--gpu-layers` limit is reached.
+/// The rest never compete with them for space and run on the CPU. Returns
+/// how many layers are on the GPU, or `None` without a GPU.
+fn plan_gpu_layers(layers: &mut [Layer]) -> Option<usize> {
+    let gpu = crate::cuda::CudaGpu::global()?;
+    let limit = crate::cuda::gpu_layer_limit().unwrap_or(usize::MAX);
+    let mut n = 0;
+    for layer in layers.iter_mut().take(limit) {
+        // Matrices without a GPU kernel run on the CPU either way.
+        let ms: Vec<_> = layer
+            .gpu_matrices()
+            .into_iter()
+            .filter(|m| crate::cuda::has_quant_kernel(m.dtype))
+            .map(QMat::gpu)
+            .collect();
+        if !ms.is_empty() && !gpu.ensure_resident(&ms) {
+            break;
+        }
+        layer.set_gpu(true);
+        n += 1;
+    }
+    Some(n)
 }
 
 pub struct Qwen3Next<'a> {
@@ -700,6 +723,7 @@ impl<'a> Qwen3Next<'a> {
                     a: vec(&n("ssm_a"), c.ssm_v_heads)?,
                     norm: vec(&n("ssm_norm.weight"), c.ssm_v_dim)?,
                     out: mat(&n("ssm_out.weight"), value_dim, e)?,
+                    gpu: false,
                 })
             } else {
                 let q_dim = c.n_head * c.head_dim;
@@ -720,6 +744,7 @@ impl<'a> Qwen3Next<'a> {
                         }),
                         None => None,
                     },
+                    gpu: false,
                 })
             };
             layers.push(Layer {
@@ -742,6 +767,7 @@ impl<'a> Qwen3Next<'a> {
                         gate: mat(&n("ffn_gate.weight"), e, c.n_ff)?,
                         up: mat(&n("ffn_up.weight"), e, c.n_ff)?,
                         down: mat(&n("ffn_down.weight"), c.n_ff, e)?,
+                        gpu: false,
                     })
                 },
             });
@@ -779,6 +805,20 @@ impl<'a> Qwen3Next<'a> {
             }
             None => None,
         };
+
+        if let Some(n) = plan_gpu_layers(&mut layers) {
+            let why = if n == layers.len() {
+                "all of them"
+            } else if Some(n) == crate::cuda::gpu_layer_limit() {
+                "the --gpu-layers limit"
+            } else {
+                "as many as fit"
+            };
+            println!(
+                "GPU/CPU split: layers 0..{n} on the GPU ({why}), {} on the CPU",
+                layers.len() - n
+            );
+        }
 
         Ok(Self {
             embd: mat("token_embd.weight", e, vocab)?,
@@ -897,7 +937,7 @@ impl<'a> Qwen3Next<'a> {
     /// Next-token logits from one token's final residual.
     fn logits(&self, x: &[f32]) -> Result<Vec<f32>> {
         let (h, _) = self.block_input(&self.output_norm, x, 1)?;
-        Ok(project(&[self.output], &h, 1)?.remove(0))
+        Ok(project(true, &[self.output], &h, 1)?.remove(0))
     }
 
     /// Run the PLE module if `layer` has it.
@@ -972,7 +1012,7 @@ impl<'a> Qwen3Next<'a> {
         let key_dim = nk * dk;
 
         // Project to q, k, v (the conv input, in that order), z, and b/a.
-        let mut outs = project(&d.projections(), h, 1)?.into_iter();
+        let mut outs = project(d.gpu, &d.projections(), h, 1)?.into_iter();
         let mut next = || outs.next().expect("projection output");
         let (qkv, z) = match d.qkvz {
             Qkvz::Interleaved(_) => deinterleave_qkvz(&next(), nk, dk, r * dv),
@@ -1018,7 +1058,7 @@ impl<'a> Qwen3Next<'a> {
                 *o *= c.out_gate(z);
             }
         }
-        Ok(project(&[d.out], &out, 1)?.remove(0))
+        Ok(project(d.gpu, &[d.out], &out, 1)?.remove(0))
     }
 
     fn moe(&self, l: &Moe, h: &[f32]) -> Result<Vec<f32>> {
@@ -1177,7 +1217,7 @@ impl<'a> Qwen3Next<'a> {
         let c = &self.cfg;
         let hd = c.head_dim;
         let (q_dim, kv_dim) = (c.n_head * hd, c.n_head_kv * hd);
-        let [qg, mut k, v] = take3(project(&[a.wq, a.wk, a.wv], h, n)?);
+        let [qg, mut k, v] = take3(project(a.gpu, &[a.wq, a.wk, a.wv], h, n)?);
 
         let mut q = vec![0.0; n * q_dim];
         let mut gate = vec![0.0; n * q_dim];
@@ -1250,7 +1290,7 @@ impl<'a> Qwen3Next<'a> {
         for (o, g) in out.iter_mut().zip(&gate) {
             *o *= sigmoid(*g);
         }
-        Ok(project(&[a.wo], &out, n)?.remove(0))
+        Ok(project(a.gpu, &[a.wo], &out, n)?.remove(0))
     }
 
     fn delta_net_batch(
@@ -1266,7 +1306,7 @@ impl<'a> Qwen3Next<'a> {
         let r = nv / nk;
         let (key_dim, value_dim, conv_dim) = (nk * dk, nv * dv, c.conv_dim());
 
-        let mut outs = project(&d.projections(), h, n)?.into_iter();
+        let mut outs = project(d.gpu, &d.projections(), h, n)?.into_iter();
         let mut next = || outs.next().expect("projection output");
         let (qkv, z) = match d.qkvz {
             Qkvz::Interleaved(_) => {
@@ -1351,7 +1391,7 @@ impl<'a> Qwen3Next<'a> {
                 }
             }
         }
-        Ok(project(&[d.out], &out, n)?.remove(0))
+        Ok(project(d.gpu, &[d.out], &out, n)?.remove(0))
     }
 
     fn moe_batch(&self, l: &Moe, h: &[f32], n: usize) -> Result<Vec<f32>> {
@@ -1506,162 +1546,14 @@ fn gpu_for(ms: &[QMat]) -> Option<&'static crate::cuda::CudaGpu> {
 /// Products of the matrices `ms` (all with the same `cols`) with the same
 /// `n` token-major inputs `x`; one token-major output per matrix. They run
 /// on the GPU when all of them can be kept in VRAM, else on the CPU.
-fn project(ms: &[QMat], x: &[f32], n: usize) -> Result<Vec<Vec<f32>>> {
-    if let Some(gpu) = gpu_for(ms) {
+fn project(on_gpu: bool, ms: &[QMat], x: &[f32], n: usize) -> Result<Vec<Vec<f32>>> {
+    if let Some(gpu) = gpu_for(ms).filter(|_| on_gpu) {
         let qs: Vec<_> = ms.iter().map(|m| m.gpu()).collect();
         if let Some(ys) = gpu.project_q(&qs, x, n) {
             return Ok(ys);
         }
     }
-    if n == 1 {
-        let jobs: Vec<_> = ms.iter().map(|&m| (m, x)).collect();
-        matvec_many(&jobs)
-    } else {
-        let jobs: Vec<_> = ms.iter().map(|&m| (m, x, n)).collect();
-        matmul_many(&jobs)
-    }
-}
-
-/// Matrix-vector products for several matrices at once, spreading all their
-/// rows over the worker threads in one go. Rows are decoded from the
-/// quantized data one at a time.
-fn matvec_many(jobs: &[(QMat, &[f32])]) -> Result<Vec<Vec<f32>>> {
-    let mut starts = Vec::with_capacity(jobs.len() + 1);
-    let (mut total, mut work, mut max_cols) = (0, 0, 0);
-    for (w, x) in jobs {
-        ensure!(
-            x.len() >= w.cols,
-            "matvec input has {} values, need {}",
-            x.len(),
-            w.cols
-        );
-        starts.push(total);
-        total += w.rows;
-        work += w.rows * w.cols;
-        max_cols = max_cols.max(w.cols);
-    }
-    starts.push(total);
-
-    let prepared: Vec<qdot::Prepared> = jobs
-        .iter()
-        .map(|(w, x)| qdot::Prepared::new(&x[..w.cols]))
-        .collect();
-    let mut flat = vec![0.0f32; total];
-    let error = std::sync::OnceLock::new();
-    par_rows(&mut flat, work, |first, ys| {
-        let mut buf = vec![0.0f32; max_cols];
-        let mut j = starts.partition_point(|&s| s <= first) - 1;
-        for (i, y) in ys.iter_mut().enumerate() {
-            let r = first + i;
-            while r >= starts[j + 1] {
-                j += 1;
-            }
-            let (w, x) = &jobs[j];
-            let rb = w.row_bytes();
-            let row = r - starts[j];
-            let data = &w.data[row * rb..(row + 1) * rb];
-            if let Some(v) = qdot::dot(w.dtype, data, &prepared[j]) {
-                *y = v;
-                continue;
-            }
-            let buf = &mut buf[..w.cols];
-            if let Err(e) = dequantize_into(data, w.dtype, buf) {
-                let _ = error.set(e);
-                return;
-            }
-            *y = dot(buf, &x[..w.cols]);
-        }
-    });
-    if let Some(e) = error.into_inner() {
-        return Err(e);
-    }
-    Ok(starts
-        .windows(2)
-        .map(|s| flat[s[0]..s[1]].to_vec())
-        .collect())
-}
-
-/// Products of several matrices with several inputs each: job `(w, x, n)`
-/// multiplies `w` by `n` token-major vectors in `x` (n × cols). Every weight
-/// row is decoded once and dotted with all `n` vectors. Outputs are
-/// token-major (n × rows).
-pub(super) fn matmul_many(jobs: &[(QMat, &[f32], usize)]) -> Result<Vec<Vec<f32>>> {
-    let mut work = 0;
-    let mut max_cols = 0;
-    for (w, x, n) in jobs {
-        ensure!(
-            x.len() >= n * w.cols,
-            "matmul input has {} values, need {n} × {}",
-            x.len(),
-            w.cols
-        );
-        work += w.rows * w.cols * n;
-        max_cols = max_cols.max(w.cols);
-    }
-    // Row-major (rows × n) while computing, so each row's results are
-    // contiguous; transposed at the end.
-    let mut outs: Vec<Vec<f32>> = jobs.iter().map(|(w, _, n)| vec![0.0; w.rows * n]).collect();
-    let mut rows: Vec<(usize, usize, &mut [f32])> = Vec::new();
-    for (j, out) in outs.iter_mut().enumerate() {
-        let n = jobs[j].2;
-        if n > 0 {
-            rows.extend(out.chunks_exact_mut(n).enumerate().map(|(r, o)| (j, r, o)));
-        }
-    }
-    // With few inputs, dotting straight from the quantized row is cheaper
-    // than decoding it; with many, decoding once and reusing it wins.
-    let prepared: Vec<Vec<qdot::Prepared>> = jobs
-        .iter()
-        .map(|(w, x, n)| {
-            if *n <= FUSED_MAX_INPUTS && qdot::supports(w.dtype) {
-                (0..*n)
-                    .map(|t| qdot::Prepared::new(&x[t * w.cols..][..w.cols]))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-    let error = std::sync::OnceLock::new();
-    par_rows(&mut rows, work, |_, rows| {
-        let mut buf = vec![0.0f32; max_cols];
-        for (j, r, o) in rows.iter_mut() {
-            let (w, x, _) = &jobs[*j];
-            let rb = w.row_bytes();
-            let data = &w.data[*r * rb..(*r + 1) * rb];
-            if !prepared[*j].is_empty() {
-                for (o, p) in o.iter_mut().zip(&prepared[*j]) {
-                    *o = qdot::dot(w.dtype, data, p).expect("supported type");
-                }
-                continue;
-            }
-            let buf = &mut buf[..w.cols];
-            if let Err(e) = dequantize_into(data, w.dtype, buf) {
-                let _ = error.set(e);
-                return;
-            }
-            for (t, o) in o.iter_mut().enumerate() {
-                *o = dot(buf, &x[t * w.cols..][..w.cols]);
-            }
-        }
-    });
-    drop(rows);
-    if let Some(e) = error.into_inner() {
-        return Err(e);
-    }
-    Ok(outs
-        .into_iter()
-        .zip(jobs)
-        .map(|(o, (w, _, n))| {
-            let mut t = vec![0.0; o.len()];
-            for (r, row) in o.chunks_exact((*n).max(1)).enumerate().take(w.rows) {
-                for (i, &v) in row.iter().enumerate() {
-                    t[i * w.rows + r] = v;
-                }
-            }
-            t
-        })
-        .collect())
+    project_cpu(ms, x, n)
 }
 
 pub(super) fn take2(v: Vec<Vec<f32>>) -> [Vec<f32>; 2] {
@@ -2154,6 +2046,7 @@ pub fn run_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::gguf::GgmlType;
 
     /// Feed `pieces` through a stop filter; returns the text it let out and
     /// whether it stopped.
@@ -2642,7 +2535,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_gpu_projections_match_cpu() {
-        use crate::cuda::random_quant_matrix;
+        use crate::inference::qmatmul::random_quant_matrix;
         if crate::cuda::CudaGpu::global().is_none() {
             eprintln!("no CUDA device, skipping");
             return;
@@ -2705,7 +2598,7 @@ mod tests {
             );
             let [g0, u0, d0] = [q[2], q[3], q[4]].map(QMat::gpu);
             assert!(gpu.ffn_q(&g0, &u0, &d0, &x, n).is_some(), "GPU declined");
-            let got = project(&q[..2], &x, n).unwrap();
+            let got = project(true, &q[..2], &x, n).unwrap();
             let want = matmul_many(&[(q[0], &x, n), (q[1], &x, n)]).unwrap();
             for (g, w) in got.iter().zip(&want) {
                 close(g, w, &format!("project, {n} tokens"));
@@ -2714,6 +2607,7 @@ mod tests {
                 gate: q[2],
                 up: q[3],
                 down: q[4],
+                gpu: true,
             };
             let [g, u] = take2(matmul_many(&[(q[2], &x, n), (q[3], &x, n)]).unwrap());
             let want = matmul_many(&[(q[4], &swiglu(&g, &u), n)])

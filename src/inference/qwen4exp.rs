@@ -19,7 +19,8 @@
 //! `modular_qwen4_exp.py`. The converter folds the `1 + w` of the RMSNorm
 //! gains into the stored weights, so gains are applied as they are.
 
-use super::qwen3next::{matmul_many, rms_norm, rope_neox, sigmoid, silu, take2, QMat};
+use super::qmatmul::{matmul_many, QMat};
+use super::qwen3next::{rms_norm, rope_neox, sigmoid, silu, take2};
 use crate::metal::compute::dot_f32_lanes as dot;
 use crate::model::dequant::dequantize_into;
 use anyhow::{ensure, Result};
