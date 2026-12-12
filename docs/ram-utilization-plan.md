@@ -1,6 +1,6 @@
 # Plan: make better use of system RAM
 
-**Status:** planned, not started. Written 2026-12-12, after the Qwen3.5 GPU projections (#15) and QSA sparse attention (#19) landed.
+**Status:** items 1 and 2 done (2026-12-12); items 3–6 planned. Written 2026-12-12, after the Qwen3.5 GPU projections (#15) and QSA sparse attention (#19) landed.
 
 **Target machine:** 96 GB RAM, RTX 5070 Laptop with 8 GB VRAM (about 5.8 GB usable as weight cache), 16 cores, Windows 11. The ideas apply to any machine where RAM is much larger than VRAM.
 
@@ -41,6 +41,8 @@ ssd-llm was built to stream models that don't fit in RAM from the SSD. On a mach
 - Mistral 7B Q4_K_M with `SSD_LLM_NO_CUDA=1` uses about 4–5 GB instead of about 29 GB, decodes faster than today, and gives the same output at temperature 0 (or within float tolerance, with the reason noted).
 - Types without a quantized CPU kernel still work, falling back to decoding per row.
 
+**Result (done):** Dense layers read their weights straight from the mmap (`CpuQLayer` in `transformer.rs`; kernels moved to `src/inference/qmatmul.rs`), so `CachedLayer` is only used by MoE models, LoRA and Metal. Mistral 7B Q4_K_M, `SSD_LLM_NO_CUDA=1`: private memory 26.6 → 0.5 GB (4.5 GB working set), decode 0.9 → 5.5 tok/s, identical output at temperature 0. Llama 2 7B Q4_0 (no direct-dot kernel, rows decoded): 24.7 → 0.55 GB, 1.8 → 2.2 tok/s, identical output. Not converted yet: `perplexity` and the unused `BatchScheduler`, which still load f32 layers. A Q4_0/Q8_0 AVX2 kernel in `qdot.rs` would speed up those formats.
+
 ### 2. Split a model between GPU and CPU on purpose
 
 **What:** For models larger than VRAM, choose at load time which whole layers go to VRAM, as many as fit in the weight-cache budget, and run the rest on the CPU from RAM. This is like llama.cpp's `-ngl`, with an option to set the number of layers by hand.
@@ -52,6 +54,8 @@ ssd-llm was built to stream models that don't fit in RAM from the SSD. On a mach
 - The Qwen path needs the same per-layer planning. Today it decides per matrix.
 
 **Done when:** a model about 2× VRAM size (e.g. a 13B–14B Q4, or a 70B Q4 for the large case) runs faster with the split than either all-CPU or the current behaviour, with the split printed at startup.
+
+**Result (done):** The split is planned once per model (`gpu_split` in `transformer.rs`, stored on `SsdStreamer`; `plan_gpu_layers` in `qwen3next.rs`), limited by `--gpu-layers N` / `SSD_LLM_GPU_LAYERS`, and printed at startup. `decode_token` runs a leading range of layers. No Llama-family model on this machine is larger than VRAM, so "2× VRAM" was simulated with Mistral 7B Q4_K_M and `SSD_LLM_CUDA_VRAM_MB=2048` (16 of 32 layers fit): decode 4.7–9.6 tok/s with the split, against 1.9–3.2 on the old behaviour and 2.6–3.0 all on the CPU (on battery power, so absolute numbers vary). Output is identical. On the Qwen path, qwen3.5:9b with a 2.5 GB cache splits 20/12 and generates at about the old speed (7.6 vs 7.4 tok/s): it already used the GPU per matrix, so planning there mostly adds the limit, the printout and an up-front upload. A real 13B–14B model is still worth testing.
 
 ### 3. MoE: hot experts in VRAM, the rest in RAM
 

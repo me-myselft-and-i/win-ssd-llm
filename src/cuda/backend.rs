@@ -3,6 +3,7 @@
 use super::cache::{weight_key, WeightCache, WeightKey};
 use super::{DecodeLayer, DecodeShape, QMatrix, MIN_GPU_ELEMENTS};
 use crate::inference::kv_cache::{KvCache, LayerKvCache};
+use crate::inference::qmatmul::random_quant_matrix;
 use crate::model::gguf::GgmlType;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
@@ -589,15 +590,18 @@ impl CudaGpu {
         .is_some()
     }
 
-    /// Run one token through every layer on the GPU: `hidden` (the token's
-    /// embedding) becomes the last layer's output, and the token's K and V
-    /// are appended to `kv` for each layer. RoPE uses `position`; the token
-    /// goes in the cache after its current contents.
+    /// Run one token through `layers`, the model's first `layers.len()`
+    /// layers (all of them, or the part of a split that runs on the GPU):
+    /// `hidden` (the token's embedding) becomes the last of these layers'
+    /// output, and the token's K and V are appended to `kv` for each of
+    /// them. RoPE uses `position`; the token goes in the cache after its
+    /// current contents.
     ///
     /// One upload and one download per token, against two per layer for the
-    /// per-layer entry points. The KV cache is copied to VRAM once and then
-    /// kept in step. Returns `false`, changing nothing, if the layers don't
-    /// all fit in VRAM (or the shapes don't fit this path).
+    /// per-layer entry points. The KV cache of these layers is copied to
+    /// VRAM once and then kept in step. Returns `false`, changing nothing,
+    /// if the layers don't all fit in VRAM (or the shapes don't fit this
+    /// path).
     pub fn decode_token(
         &self,
         layers: &[DecodeLayer],
@@ -617,7 +621,7 @@ impl CudaGpu {
         let seq = kv.seq_len();
         let max_len = kv.max_seq_len();
         if n_layers == 0
-            || n_layers != kv.n_layers()
+            || n_layers > kv.n_layers()
             || n_head == 0
             || n_head_kv == 0
             || !head_dim.is_multiple_of(2)
@@ -627,6 +631,7 @@ impl CudaGpu {
             return false;
         }
         let (kv_layers, gpu_kv) = kv.parts_mut();
+        let kv_layers = &mut kv_layers[..n_layers];
         let out = self.run(|g| {
             let Some(keys) = g.resident_decode(layers)? else {
                 return Ok(None);
@@ -1646,36 +1651,6 @@ fn compile_cubin(src: &str, arch: &str) -> Result<Vec<u8>, String> {
         out
     };
     out
-}
-
-/// `rows` × `cols` of random `dtype` blocks for testing kernels: arbitrary
-/// quant bits, with every fp16 scale a small finite number so the weights
-/// decode to sane values. Only formats with GPU kernels are supported.
-pub(crate) fn random_quant_matrix(dtype: GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
-    let (block, scales): (usize, &[usize]) = match dtype {
-        GgmlType::Q4_0 => (18, &[0]),
-        GgmlType::Q8_0 => (34, &[0]),
-        GgmlType::Q4K => (144, &[0, 2]),
-        GgmlType::Q5K => (176, &[0, 2]),
-        GgmlType::Q6K => (210, &[208]),
-        other => panic!("no test blocks for {other:?}"),
-    };
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
-    let n = crate::model::dequant::row_bytes(dtype, cols) * rows;
-    let mut bytes: Vec<u8> = (0..n).map(|_| next() as u8).collect();
-    for b in bytes.chunks_exact_mut(block) {
-        for &at in scales {
-            let v = 0.002 + (next() % 1000) as f32 * 1e-5;
-            b[at..at + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
-        }
-    }
-    bytes
 }
 
 /// CPU reference for a GGUF matrix: decode it, then a plain f32 matmul.

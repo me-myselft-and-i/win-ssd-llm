@@ -13,6 +13,9 @@ use tracing::{debug, info};
 pub struct SsdStreamer {
     loader: MmapLoader,
     budget: usize,
+    /// How many of the model's first layers run on the GPU, planned on
+    /// first use.
+    gpu_layers: std::sync::OnceLock<usize>,
 }
 
 impl SsdStreamer {
@@ -27,7 +30,11 @@ impl SsdStreamer {
             budget as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
-        Ok(Self { loader, budget })
+        Ok(Self {
+            loader,
+            budget,
+            gpu_layers: std::sync::OnceLock::new(),
+        })
     }
 
     /// Load a specific tensor's data and dequantize to f32
@@ -79,6 +86,12 @@ impl SsdStreamer {
         for tensor in gguf.layer_tensors(layer_idx) {
             self.loader.evict(tensor.offset, tensor.size_bytes);
         }
+    }
+
+    /// How many of the model's first layers run on the GPU: `plan`'s answer,
+    /// computed on the first call and kept for the model's lifetime.
+    pub fn gpu_layers(&self, plan: impl FnOnce() -> usize) -> usize {
+        *self.gpu_layers.get_or_init(plan)
     }
 
     /// Memory budget in bytes (the `--memory-budget` setting).

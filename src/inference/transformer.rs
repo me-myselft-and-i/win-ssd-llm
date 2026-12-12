@@ -7,6 +7,7 @@ use crate::inference::kv_cache::KvCache;
 use crate::inference::lora::LoraManager;
 use crate::inference::moe::{self, ExpertWeights, MoeConfig};
 use crate::inference::output_head::OutputHead;
+use crate::inference::qmatmul::{project_cpu, QMat};
 use crate::inference::sampler::{MirostatMode, Sampler};
 use crate::inference::tokenizer::SimpleTokenizer;
 use crate::metal::compute::MetalCompute;
@@ -180,21 +181,47 @@ pub fn batch_prefill_lora(
     let prefill_start = std::time::Instant::now();
     let mut load_time = std::time::Duration::ZERO;
     let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
-    // LoRA edits the decoded f32 weights, so it needs the f32 path.
-    let try_gpu_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
+    // LoRA edits the decoded f32 weights, so it needs the f32 path; so does
+    // Metal, whose kernels take f32.
+    let try_quant_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
+    let n_gpu = if try_quant_layers {
+        gpu_split(gguf, streamer, n_embd, q_dim, kv_dim)
+    } else {
+        0
+    };
 
     for layer_idx in 0..n_layers {
         // Issue prefetch for next layer(s)
         prefetcher.on_layer_start(layer_idx, n_layers, streamer, gguf, layer_cache);
 
-        // Layers whose quantized weights fit in VRAM run there, never
-        // decoded to f32.
-        if try_gpu_layers {
-            if let Some(gl) = gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim) {
+        // The layers planned for the GPU run there from their quantized
+        // weights in VRAM, never decoded to f32.
+        if try_quant_layers {
+            if let Some(gl) = (layer_idx < n_gpu)
+                .then(|| gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim))
+                .flatten()
+            {
                 layer_batched(
                     &gl,
                     &gl.attn_norm,
                     &gl.ffn_norm,
+                    &mut hidden_states,
+                    kv_cache.layer_mut(layer_idx as usize),
+                    start_position,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    rope_theta,
+                );
+                prefetcher.on_layer_done(layer_idx, streamer, gguf);
+                continue;
+            }
+            // The rest run on the CPU from their quantized weights.
+            if let Some(cl) = cpu_q_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim) {
+                layer_batched(
+                    &cl,
+                    &cl.0.attn_norm,
+                    &cl.0.ffn_norm,
                     &mut hidden_states,
                     kv_cache.layer_mut(layer_idx as usize),
                     start_position,
@@ -516,10 +543,74 @@ impl LayerWeights for GpuLayer<'_> {
     }
 }
 
+/// A dense Llama-style layer's seven projection matrices, borrowed from the
+/// memory-mapped file in their GGUF format, and its two norms.
+struct LayerMats<'a> {
+    q: QMat<'a>,
+    k: QMat<'a>,
+    v: QMat<'a>,
+    o: QMat<'a>,
+    gate: QMat<'a>,
+    up: QMat<'a>,
+    down: QMat<'a>,
+    attn_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+}
+
+impl<'a> LayerMats<'a> {
+    fn all(&self) -> [QMat<'a>; 7] {
+        [
+            self.q, self.k, self.v, self.o, self.gate, self.up, self.down,
+        ]
+    }
+}
+
+/// Layer `layer_idx`'s matrices, if it is a dense Llama-style layer whose
+/// tensors all have the expected shapes. Nothing is decoded but the norms.
+fn layer_mats<'a>(
+    gguf: &GgufFile,
+    streamer: &'a SsdStreamer,
+    layer_idx: u32,
+    n_embd: usize,
+    q_dim: usize,
+    kv_dim: usize,
+) -> Option<LayerMats<'a>> {
+    let tensor = |suffix: &str| gguf.find_tensor(&format!("blk.{layer_idx}.{suffix}"));
+    // GGUF dimensions are [cols, rows].
+    let mat = |suffix: &str, rows: usize, cols: usize| -> Option<QMat<'a>> {
+        let ti = tensor(suffix)?;
+        if ti.dimensions != [cols as u64, rows as u64] {
+            return None;
+        }
+        let m = QMat {
+            data: streamer.tensor_bytes(ti).ok()?,
+            dtype: ti.dtype,
+            rows,
+            cols,
+        };
+        m.gpu().is_well_formed().then_some(m)
+    };
+    let norm = |suffix: &str| -> Option<Vec<f32>> {
+        let w = streamer.load_tensor_f32(tensor(suffix)?).ok()?;
+        (w.len() == n_embd).then_some(w)
+    };
+    let n_ff = *tensor("ffn_gate.weight")?.dimensions.get(1)? as usize;
+    Some(LayerMats {
+        q: mat("attn_q.weight", q_dim, n_embd)?,
+        k: mat("attn_k.weight", kv_dim, n_embd)?,
+        v: mat("attn_v.weight", kv_dim, n_embd)?,
+        o: mat("attn_output.weight", n_embd, q_dim)?,
+        gate: mat("ffn_gate.weight", n_ff, n_embd)?,
+        up: mat("ffn_up.weight", n_ff, n_embd)?,
+        down: mat("ffn_down.weight", n_embd, n_ff)?,
+        attn_norm: norm("attn_norm.weight")?,
+        ffn_norm: norm("ffn_norm.weight")?,
+    })
+}
+
 /// Layer `layer_idx` as a [`GpuLayer`], if it is a dense Llama-style layer
 /// and all seven of its projection matrices are (or can now be made)
-/// resident in VRAM. `None` → use the f32 path.
-#[allow(clippy::too_many_arguments)]
+/// resident in VRAM. `None` → run it on the CPU.
 fn gpu_layer<'a>(
     gguf: &GgufFile,
     streamer: &'a SsdStreamer,
@@ -529,63 +620,130 @@ fn gpu_layer<'a>(
     kv_dim: usize,
 ) -> Option<GpuLayer<'a>> {
     let cuda = crate::cuda::CudaGpu::global()?;
-    let tensor = |suffix: &str| gguf.find_tensor(&format!("blk.{layer_idx}.{suffix}"));
-    // GGUF dimensions are [cols, rows].
-    let mat = |suffix: &str, rows: usize, cols: usize| -> Option<QMatrix<'a>> {
-        let ti = tensor(suffix)?;
-        if ti.dimensions != [cols as u64, rows as u64] {
-            return None;
-        }
-        let m = QMatrix {
-            data: streamer.tensor_bytes(ti).ok()?,
-            dtype: ti.dtype,
-            rows,
-            cols,
-        };
-        m.is_well_formed().then_some(m)
-    };
-    let n_ff = *tensor("ffn_gate.weight")?.dimensions.get(1)? as usize;
-    let layer = GpuLayer {
-        cuda,
-        q: mat("attn_q.weight", q_dim, n_embd)?,
-        k: mat("attn_k.weight", kv_dim, n_embd)?,
-        v: mat("attn_v.weight", kv_dim, n_embd)?,
-        o: mat("attn_output.weight", n_embd, q_dim)?,
-        gate: mat("ffn_gate.weight", n_ff, n_embd)?,
-        up: mat("ffn_up.weight", n_ff, n_embd)?,
-        down: mat("ffn_down.weight", n_embd, n_ff)?,
-        attn_norm: Vec::new(),
-        ffn_norm: Vec::new(),
-    };
-    let norm = |suffix: &str| -> Option<Vec<f32>> {
-        let w = streamer.load_tensor_f32(tensor(suffix)?).ok()?;
-        (w.len() == n_embd).then_some(w)
-    };
-    let (attn_norm, ffn_norm) = (norm("attn_norm.weight")?, norm("ffn_norm.weight")?);
-    let all = [
-        layer.q, layer.k, layer.v, layer.o, layer.gate, layer.up, layer.down,
-    ];
+    let m = layer_mats(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim)?;
+    let all = m.all().map(QMat::gpu);
     if !cuda.ensure_resident(&all) {
         return None;
     }
+    let [q, k, v, o, gate, up, down] = all;
     Some(GpuLayer {
-        attn_norm,
-        ffn_norm,
-        ..layer
+        cuda,
+        q,
+        k,
+        v,
+        o,
+        gate,
+        up,
+        down,
+        attn_norm: m.attn_norm,
+        ffn_norm: m.ffn_norm,
     })
 }
 
-/// Every layer as a [`DecodeLayer`], for decoding a token entirely on the
-/// GPU. `None` if any layer lacks a tensor or has a shape this path doesn't
-/// handle.
+/// A dense layer computed on the CPU straight from its quantized weights in
+/// the memory-mapped file: only one row per worker thread is ever decoded,
+/// so the layer costs no RAM beyond the OS page cache of the file.
+struct CpuQLayer<'a>(LayerMats<'a>);
+
+impl CpuQLayer<'_> {
+    fn project(&self, ms: &[QMat], xs: &[f32], n_tok: usize) -> Vec<Vec<f32>> {
+        project_cpu(ms, xs, n_tok).expect("cpu_q_layer checked every matrix decodes")
+    }
+}
+
+impl LayerWeights for CpuQLayer<'_> {
+    fn qkv(&self, xs: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let m = &self.0;
+        let mut outs = self.project(&[m.q, m.k, m.v], xs, n_tok).into_iter();
+        let mut next = || outs.next().expect("three projections");
+        (next(), next(), next())
+    }
+    fn out(&self, attn: &[f32], n_tok: usize) -> Vec<f32> {
+        self.project(&[self.0.o], attn, n_tok).remove(0)
+    }
+    fn ffn(&self, xs: &[f32], n_tok: usize) -> Vec<f32> {
+        let m = &self.0;
+        let mut gu = self.project(&[m.gate, m.up], xs, n_tok);
+        let up = gu.pop().expect("two projections");
+        let mut act = gu.pop().expect("two projections");
+        crate::metal::compute::silu_f32(&mut act);
+        for (g, u) in act.iter_mut().zip(&up) {
+            *g *= u;
+        }
+        self.project(&[m.down], &act, n_tok).remove(0)
+    }
+}
+
+/// Layer `layer_idx` as a [`CpuQLayer`], if it is a dense Llama-style layer
+/// whose matrices this CPU path can decode. `None` → use the f32 path.
+fn cpu_q_layer<'a>(
+    gguf: &GgufFile,
+    streamer: &'a SsdStreamer,
+    layer_idx: u32,
+    n_embd: usize,
+    q_dim: usize,
+    kv_dim: usize,
+) -> Option<CpuQLayer<'a>> {
+    let m = layer_mats(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim)?;
+    // Decoding one row of each matrix proves its type is supported.
+    let mut buf = Vec::new();
+    for w in m.all() {
+        buf.resize(w.cols, 0.0);
+        crate::model::dequant::dequantize_into(&w.data[..w.row_bytes()], w.dtype, &mut buf).ok()?;
+    }
+    Some(CpuQLayer(m))
+}
+
+/// How many of the model's first layers run on the GPU; the rest run on
+/// the CPU from their quantized weights. Planned once per model: layers are
+/// made resident in VRAM in order until one doesn't fit or the
+/// `--gpu-layers` limit is reached, so the GPU holds whole layers and the
+/// layers it can't hold never compete with them for space.
+fn gpu_split(
+    gguf: &GgufFile,
+    streamer: &SsdStreamer,
+    n_embd: usize,
+    q_dim: usize,
+    kv_dim: usize,
+) -> u32 {
+    let n_layers = gguf.n_layers();
+    streamer.gpu_layers(|| {
+        if crate::cuda::CudaGpu::global().is_none() {
+            return 0;
+        }
+        let limit =
+            crate::cuda::gpu_layer_limit().map_or(n_layers, |l| l.min(n_layers as usize) as u32);
+        let mut n = 0;
+        while n < limit && gpu_layer(gguf, streamer, n, n_embd, q_dim, kv_dim).is_some() {
+            n += 1;
+        }
+        let why = if n == n_layers {
+            "all of them"
+        } else if n == limit {
+            "the --gpu-layers limit"
+        } else {
+            "as many as fit"
+        };
+        info!(
+            "GPU/CPU split: layers 0..{n} on the GPU ({why}), {} on the CPU",
+            n_layers - n
+        );
+        n as usize
+    }) as u32
+}
+
+/// The first `n` layers as [`DecodeLayer`]s, for decoding a token through
+/// them on the GPU in one go. `None` if any of them lacks a tensor or has a
+/// shape this path doesn't handle.
 fn decode_layers<'a>(
     gguf: &GgufFile,
     streamer: &'a SsdStreamer,
+    n: u32,
     n_embd: usize,
     q_dim: usize,
     kv_dim: usize,
 ) -> Option<Vec<DecodeLayer<'a>>> {
-    (0..gguf.n_layers())
+    (0..n)
         .map(|li| {
             let tensor = |suffix: &str| gguf.find_tensor(&format!("blk.{li}.{suffix}"));
             // GGUF dimensions are [cols, rows]; norms are one row.
@@ -712,7 +870,7 @@ fn prefill_layer_batched(
 /// projection, RMSNorm and SwiGLU FFN, both with residual adds.
 #[allow(clippy::too_many_arguments)]
 fn layer_batched(
-    weights: &impl LayerWeights,
+    weights: &(impl LayerWeights + ?Sized),
     attn_norm: &[f32],
     ffn_norm: &[f32],
     hidden: &mut [Vec<f32>],
@@ -847,15 +1005,22 @@ fn forward_pass(
     let metal_compute = MetalCompute::shared();
     let metal_gpu = MetalGpu::shared();
     let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
-    // LoRA edits the decoded f32 weights, so it needs the f32 path.
-    let try_gpu_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
+    // LoRA edits the decoded f32 weights, so it needs the f32 path; so does
+    // Metal, whose kernels take f32.
+    let try_quant_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
 
-    // When the whole model fits in VRAM, the token runs through every layer
-    // there in one round trip.
-    if try_gpu_layers {
+    // The layers planned for the GPU: the token runs through all of them
+    // there in one round trip, then through the rest on the CPU.
+    let n_gpu = if try_quant_layers {
+        gpu_split(gguf, streamer, n_embd, q_dim, kv_dim)
+    } else {
+        0
+    };
+    let mut first_layer = 0;
+    if n_gpu > 0 {
         if let (Some(cuda), Some(layers)) = (
             crate::cuda::CudaGpu::global(),
-            decode_layers(gguf, streamer, n_embd, q_dim, kv_dim),
+            decode_layers(gguf, streamer, n_gpu, n_embd, q_dim, kv_dim),
         ) {
             let shape = DecodeShape {
                 n_head,
@@ -865,23 +1030,43 @@ fn forward_pass(
                 eps: RMS_NORM_EPS,
             };
             if cuda.decode_token(&layers, &shape, kv_cache, hidden_state, position) {
-                return Ok(());
+                first_layer = n_gpu;
             }
         }
     }
 
-    for layer_idx in 0..n_layers {
+    for layer_idx in first_layer..n_layers {
         // Issue prefetch for next layer(s)
         prefetcher.on_layer_start(layer_idx, n_layers, streamer, gguf, layer_cache);
 
-        // Layers whose quantized weights fit in VRAM run there, never
-        // decoded to f32.
-        if try_gpu_layers {
-            if let Some(gl) = gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim) {
+        // The layers planned for the GPU run there (one at a time if the
+        // whole-token decode above declined), never decoded to f32.
+        if try_quant_layers {
+            if let Some(gl) = (layer_idx < n_gpu)
+                .then(|| gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim))
+                .flatten()
+            {
                 layer_batched(
                     &gl,
                     &gl.attn_norm,
                     &gl.ffn_norm,
+                    std::slice::from_mut(hidden_state),
+                    kv_cache.layer_mut(layer_idx as usize),
+                    position,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    rope_theta,
+                );
+                prefetcher.on_layer_done(layer_idx, streamer, gguf);
+                continue;
+            }
+            // The rest run on the CPU from their quantized weights.
+            if let Some(cl) = cpu_q_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim) {
+                layer_batched(
+                    &cl,
+                    &cl.0.attn_norm,
+                    &cl.0.ffn_norm,
                     std::slice::from_mut(hidden_state),
                     kv_cache.layer_mut(layer_idx as usize),
                     position,
@@ -1711,7 +1896,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_gpu_layer_matches_f32_layer() {
-        use crate::cuda::random_quant_matrix;
+        use crate::inference::qmatmul::random_quant_matrix;
         use crate::model::gguf::GgmlType;
         let Some(cuda) = crate::cuda::CudaGpu::global() else {
             eprintln!("skipping: no CUDA GPU");
@@ -1836,8 +2021,8 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_gpu_decode_token_matches_cpu_layers() {
-        use crate::cuda::random_quant_matrix;
         use crate::inference::kv_cache::KvCache;
+        use crate::inference::qmatmul::random_quant_matrix;
         use crate::model::gguf::GgmlType;
         let Some(cuda) = crate::cuda::CudaGpu::global() else {
             eprintln!("skipping: no CUDA GPU");
@@ -1914,35 +2099,38 @@ mod tests {
                 ]
             })
             .collect();
-        // The CPU path: every layer through layer_batched with f32 weights.
+        // The CPU path: layer `l` through layer_batched with f32 weights.
+        let cpu_layer = |l: usize, kv: &mut KvCache, hidden: &mut [Vec<f32>], pos: usize| {
+            let w = F32Weights {
+                wq: &dec[l][0],
+                wk: &dec[l][1],
+                wv: &dec[l][2],
+                wo: &dec[l][3],
+                wg: &dec[l][4],
+                wu: &dec[l][5],
+                wd: &dec[l][6],
+                n_embd,
+                q_dim,
+                kv_dim,
+                compute: None,
+            };
+            let [an, fnorm] = &norms[l];
+            layer_batched(
+                &w,
+                an,
+                fnorm,
+                hidden,
+                kv.layer_mut(l),
+                pos,
+                n_head,
+                n_head_kv,
+                head_dim,
+                TEST_ROPE_THETA,
+            );
+        };
         let cpu_step = |kv: &mut KvCache, hidden: &mut [Vec<f32>], pos: usize| {
             for l in 0..n_layers {
-                let w = F32Weights {
-                    wq: &dec[l][0],
-                    wk: &dec[l][1],
-                    wv: &dec[l][2],
-                    wo: &dec[l][3],
-                    wg: &dec[l][4],
-                    wu: &dec[l][5],
-                    wd: &dec[l][6],
-                    n_embd,
-                    q_dim,
-                    kv_dim,
-                    compute: None,
-                };
-                let [an, fnorm] = &norms[l];
-                layer_batched(
-                    &w,
-                    an,
-                    fnorm,
-                    hidden,
-                    kv.layer_mut(l),
-                    pos,
-                    n_head,
-                    n_head_kv,
-                    head_dim,
-                    TEST_ROPE_THETA,
-                );
+                cpu_layer(l, kv, hidden, pos);
             }
         };
         let shape = DecodeShape {
@@ -2034,6 +2222,143 @@ mod tests {
                 7000,
                 "after rollback and CPU tokens",
             );
+        }
+
+        // A GPU/CPU split: the first two layers in one GPU call, the last on
+        // the CPU, must match all three on the CPU. The GPU appends K/V only
+        // for its own layers.
+        let new_cache = || KvCache::new(n_layers, n_head_kv, head_dim, 4096);
+        let (mut split_kv, mut cpu_kv) = (new_cache(), new_cache());
+        let prompt: Vec<Vec<f32>> = (0..20).map(|t| data(n_embd, 8000 + t)).collect();
+        for kv in [&mut split_kv, &mut cpu_kv] {
+            let mut h = prompt.clone();
+            cpu_step(kv, &mut h, 0);
+        }
+        for t in 0..4 {
+            let what = format!("split decode {t}");
+            let pos = cpu_kv.seq_len();
+            let x = data(n_embd, 9000 + t);
+            let mut got = vec![x.clone()];
+            assert!(
+                cuda.decode_token(&layers[..2], &shape, &mut split_kv, &mut got[0], pos),
+                "{what}: decode_token declined"
+            );
+            assert_eq!(
+                split_kv.layer(2).seq_len(),
+                pos,
+                "{what}: CPU layer untouched"
+            );
+            cpu_layer(2, &mut split_kv, &mut got, pos);
+            let mut want = vec![x];
+            cpu_step(&mut cpu_kv, &mut want, pos);
+            close(&what, &got[0], &want[0]);
+            for l in 0..n_layers {
+                let (g, c) = (split_kv.layer(l), cpu_kv.layer(l));
+                assert_eq!(g.seq_len(), c.seq_len(), "{what}: layer {l} length");
+                close(&format!("{what}: layer {l} K"), &g.keys[pos], &c.keys[pos]);
+            }
+        }
+    }
+
+    /// The CPU path that reads quantized weights straight from the file and
+    /// the f32 path give the same layer output for the same weights, for
+    /// single tokens (decode) and a batch (prefill), including a format
+    /// without a direct-dot kernel (Q4_0), whose rows are decoded.
+    #[test]
+    fn test_cpu_quant_layer_matches_f32_layer() {
+        use crate::inference::qmatmul::random_quant_matrix;
+        use crate::model::gguf::GgmlType;
+        let (n_embd, n_head, n_head_kv, head_dim, n_ff) = (256, 4, 2, 64, 512);
+        let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+        let shapes = [
+            (GgmlType::Q4K, q_dim, n_embd),
+            (GgmlType::Q8_0, kv_dim, n_embd),
+            (GgmlType::Q6K, kv_dim, n_embd),
+            (GgmlType::Q5K, n_embd, q_dim),
+            (GgmlType::Q4K, n_ff, n_embd),
+            (GgmlType::Q4_0, n_ff, n_embd),
+            (GgmlType::Q6K, n_embd, n_ff),
+        ];
+        let blobs: Vec<Vec<u8>> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, r, c))| random_quant_matrix(t, r, c, 500 + i as u64))
+            .collect();
+        let m = |i: usize| QMat {
+            data: &blobs[i],
+            dtype: shapes[i].0,
+            rows: shapes[i].1,
+            cols: shapes[i].2,
+        };
+        let dec: Vec<Vec<f32>> = (0..7)
+            .map(|i| {
+                let q = m(i);
+                crate::model::dequant::dequantize(q.data, q.dtype, q.rows * q.cols).unwrap()
+            })
+            .collect();
+        let (attn_norm, ffn_norm) = (data(n_embd, 17), data(n_embd, 18));
+        let quant = CpuQLayer(LayerMats {
+            q: m(0),
+            k: m(1),
+            v: m(2),
+            o: m(3),
+            gate: m(4),
+            up: m(5),
+            down: m(6),
+            attn_norm: attn_norm.clone(),
+            ffn_norm: ffn_norm.clone(),
+        });
+        let f32w = F32Weights {
+            wq: &dec[0],
+            wk: &dec[1],
+            wv: &dec[2],
+            wo: &dec[3],
+            wg: &dec[4],
+            wu: &dec[5],
+            wd: &dec[6],
+            n_embd,
+            q_dim,
+            kv_dim,
+            compute: None,
+        };
+        let tokens: Vec<Vec<f32>> = (0..8).map(|t| data(n_embd, 600 + t)).collect();
+        let layer = |w: &dyn LayerWeights| {
+            let mut kv = crate::inference::kv_cache::LayerKvCache::new(n_head_kv, head_dim);
+            let mut step = |h: &mut [Vec<f32>], pos: usize| {
+                layer_batched(
+                    w,
+                    &attn_norm,
+                    &ffn_norm,
+                    h,
+                    &mut kv,
+                    pos,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    TEST_ROPE_THETA,
+                )
+            };
+            // Three single tokens, then a batch of five.
+            let mut out = Vec::new();
+            for (pos, t) in tokens[..3].iter().enumerate() {
+                let mut h = vec![t.clone()];
+                step(&mut h, pos);
+                out.extend(h);
+            }
+            let mut batch = tokens[3..].to_vec();
+            step(&mut batch, 3);
+            out.extend(batch);
+            out
+        };
+        let (got, want) = (layer(&quant), layer(&f32w));
+        for (t, (g, w)) in got.iter().zip(&want).enumerate() {
+            let scale = w.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (a, b) in g.iter().zip(w) {
+                assert!(
+                    (a - b).abs() <= 1e-4 * scale,
+                    "token {t}: quantized {a} vs f32 {b}"
+                );
+            }
         }
     }
 
