@@ -47,6 +47,7 @@
 
 ### Fixed
 
+- **Models of an unsupported architecture are refused.** `run`, `chat`, `serve`, `perplexity` and `--draft-model` used to run any GGUF through the Llama code, which for other architectures (e.g. Gemma, Nemotron, BERT) produced nonsense. They now stop with an error naming the model's architecture and the supported ones (`llama`, which Mistral, Mixtral and TinyLlama files declare, and the Qwen3-Next family where the command supports it). `info` still opens any GGUF.
 - **`serve` ignored request bodies sent with a lowercase `content-length` header**, as Node's fetch sends it. Header names are now matched case-insensitively.
 - **`serve` cut prompts off at the first escaped quote.** Request strings and chat messages are now read with a JSON parser, so `\"`, `\n` and other escapes arrive decoded. Before, a prompt containing `print(\"hi\")` ended at `print(`, and `\n` reached the model as a backslash and an `n`.
 - "Metal GPU not available on this platform" was logged as a warning on every Windows and Linux run. It is now a debug message; the startup banner already says which GPU backend is used.

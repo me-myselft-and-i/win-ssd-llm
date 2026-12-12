@@ -16,7 +16,7 @@ mod parallel;
 mod pull;
 mod ssd;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -510,6 +510,7 @@ fn main() -> Result<()> {
             );
 
             let gguf = model::gguf::GgufFile::open(&model)?;
+            inference::check_arch(gguf.architecture(), true)?;
             if inference::qwen3next::supports_arch(gguf.architecture()) {
                 let sampler = inference::sampler::Sampler::new(temperature, top_k, top_p);
                 return inference::qwen3next::run_prompt(&model, &prompt, max_tokens, &sampler);
@@ -637,6 +638,7 @@ fn main() -> Result<()> {
                     draft_path.display()
                 );
                 let draft_gguf = model::gguf::GgufFile::open(&draft_path)?;
+                inference::check_arch(draft_gguf.architecture(), false).context("draft model")?;
                 let draft_loader = ssd::streamer::SsdStreamer::new(&draft_path, budget / 4)?;
                 let mut draft_cache = model::cache::LayerCache::new(budget / 4);
 
@@ -907,6 +909,7 @@ fn main() -> Result<()> {
             info!("Loading model: {}", model.display());
 
             let gguf = model::gguf::GgufFile::open(&model)?;
+            inference::check_arch(gguf.architecture(), true)?;
             if inference::qwen3next::supports_arch(gguf.architecture()) {
                 let sampler = inference::sampler::Sampler::with_penalties(
                     temperature,
@@ -996,6 +999,7 @@ fn main() -> Result<()> {
             }
 
             let gguf = model::gguf::GgufFile::open(&model)?;
+            inference::check_arch(gguf.architecture(), false)?;
             println!(
                 "Model: {} ({} layers, {} embd, ctx {})",
                 model.display(),

@@ -32,3 +32,61 @@ pub mod tool_use;
 pub mod transformer;
 #[allow(clippy::needless_range_loop, clippy::excessive_precision)]
 pub mod vision;
+
+/// Architectures the general transformer (`transformer.rs`) runs. Models
+/// built on Llama's layers, such as Mistral, Mixtral and TinyLlama, declare
+/// `llama` in their GGUF files.
+pub const TRANSFORMER_ARCHS: [&str; 1] = ["llama"];
+
+/// Fail unless ssd-llm can run a model of architecture `arch`. With
+/// `qwen3next` false, only the general transformer's architectures count
+/// (for commands that don't support the Qwen3-Next family).
+///
+/// Without this check, an unknown architecture would run through the Llama
+/// code and produce nonsense instead of an error.
+pub fn check_arch(arch: &str, qwen3next: bool) -> anyhow::Result<()> {
+    if TRANSFORMER_ARCHS.contains(&arch) || (qwen3next && qwen3next::supports_arch(arch)) {
+        return Ok(());
+    }
+    let mut supported: Vec<&str> = TRANSFORMER_ARCHS.to_vec();
+    if qwen3next {
+        supported.extend(qwen3next::ARCHS);
+    }
+    let elsewhere = if !qwen3next && qwen3next::supports_arch(arch) {
+        "; run it with `run`, `chat` or `serve` instead"
+    } else {
+        ""
+    };
+    anyhow::bail!(
+        "the model's architecture `{arch}` is not supported{} (supported: {}){elsewhere}",
+        if qwen3next { "" } else { " by this command" },
+        supported.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_check_arch_accepts_supported_architectures() {
+        for arch in ["llama", "qwen3next", "qwen35", "qwen35moe", "qwen4exp"] {
+            check_arch(arch, true).unwrap();
+        }
+        check_arch("llama", false).unwrap();
+    }
+
+    #[test]
+    fn test_check_arch_names_the_problem() {
+        let err = check_arch("nemotron_h", true).unwrap_err().to_string();
+        assert!(err.contains("`nemotron_h`"), "{err}");
+        assert!(err.contains("llama, qwen3next, qwen35"), "{err}");
+
+        let err = check_arch("qwen35", false).unwrap_err().to_string();
+        assert!(err.contains("by this command"), "{err}");
+        assert!(err.contains("`run`, `chat` or `serve`"), "{err}");
+
+        let err = check_arch("unknown", false).unwrap_err().to_string();
+        assert!(!err.contains("qwen35") && !err.contains("instead"), "{err}");
+    }
+}

@@ -245,6 +245,7 @@ impl ApiServer {
         // Load model
         info!("Loading model: {}", self.config.model_path.display());
         let gguf = GgufFile::open(&self.config.model_path)?;
+        crate::inference::check_arch(gguf.architecture(), true)?;
         let streamer = SsdStreamer::new(&self.config.model_path, self.config.memory_budget)?;
         let cache = LayerCache::new(self.config.memory_budget);
         let qwen = if qwen3next::supports_arch(gguf.architecture()) {
