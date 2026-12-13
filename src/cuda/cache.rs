@@ -153,6 +153,17 @@ impl<B> WeightCache<B> {
         Ok(true)
     }
 
+    /// Drop `key`, freeing its space. Returns whether it was cached.
+    pub fn remove(&mut self, key: &WeightKey) -> bool {
+        match self.entries.remove(key) {
+            Some(e) => {
+                self.used_bytes -= e.bytes;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn get(&self, key: &WeightKey) -> Option<&B> {
         self.entries.get(key).map(|e| &e.buf)
     }

@@ -246,6 +246,16 @@ mod stub {
         ) -> bool {
             false
         }
+        pub fn cache_room(&self) -> usize {
+            0
+        }
+        pub fn is_resident(&self, _: &[super::QMatrix]) -> bool {
+            false
+        }
+        pub fn evict(&self, _: &[super::QMatrix]) {}
+        pub fn experts_q(&self, _: &[[super::QMatrix; 3]], _: &[f32]) -> Option<Vec<Vec<f32>>> {
+            None
+        }
         pub fn decode_token(
             &self,
             _: &[super::DecodeLayer],

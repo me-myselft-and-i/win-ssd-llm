@@ -16,6 +16,7 @@
 //! `src/models/qwen3next.cpp` and Hugging Face's `modeling_qwen3_next.py`.
 
 use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
+use crate::inference::hot_experts::{HotExperts, MAX_SWAPS, PROMPT_SWAPS};
 use crate::inference::qmatmul::{matmul_many, matvec_many, project_cpu, QMat};
 use crate::inference::qwen4exp::{
     HyperMix, IndexState, Indexer, IndexerShape, NgramHash, Ple, PleState, Rope, Streams,
@@ -367,6 +368,27 @@ struct Moe<'a> {
     down_sh: QMat<'a>,
     /// Input weights of the shared expert's scalar sigmoid gate.
     sh_gate: Vec<f32>,
+    /// Whether the shared expert runs on the GPU (see [`plan_gpu_layers`]).
+    gpu: bool,
+    /// Which routed experts are kept in VRAM, when there is room for some
+    /// (see [`plan_hot_experts`]).
+    hot: Option<std::sync::Mutex<HotExperts>>,
+}
+
+impl<'a> Moe<'a> {
+    /// Expert `x`'s gate, up and down matrices: rows of the packed tensors.
+    fn expert(&self, x: usize) -> [QMat<'a>; 3] {
+        let (ff, e) = (self.down_exps.cols, self.gate_exps.cols);
+        [
+            self.gate_exps.rows(x * ff, ff),
+            self.up_exps.rows(x * ff, ff),
+            self.down_exps.rows(x * e, e),
+        ]
+    }
+
+    fn shared(&self) -> [QMat<'a>; 3] {
+        [self.gate_sh, self.up_sh, self.down_sh]
+    }
 }
 
 /// A dense SwiGLU feed-forward: down(silu(gate·h) ⊙ up·h).
@@ -404,7 +426,7 @@ impl Dense<'_> {
 }
 
 enum Ffn<'a> {
-    Moe(Moe<'a>),
+    Moe(Box<Moe<'a>>),
     Dense(Dense<'a>),
 }
 
@@ -417,8 +439,9 @@ struct Layer<'a> {
 
 impl<'a> Layer<'a> {
     /// The matrices that run on the GPU when the layer is planned there:
-    /// the mixer's projections and a dense feed-forward. Experts, and the
-    /// router and shared expert next to them, stay on the CPU.
+    /// the mixer's projections and a dense feed-forward, or the shared
+    /// expert of a mixture of experts. The routed experts get whatever VRAM
+    /// is left (see [`plan_hot_experts`]); the router stays on the CPU.
     fn gpu_matrices(&self) -> Vec<QMat<'a>> {
         let mut ms = match &self.mixer {
             Mixer::Attention(a) => vec![a.wq, a.wk, a.wv, a.wo],
@@ -428,8 +451,9 @@ impl<'a> Layer<'a> {
                 ms
             }
         };
-        if let Ffn::Dense(d) = &self.ffn {
-            ms.extend([d.gate, d.up, d.down]);
+        match &self.ffn {
+            Ffn::Dense(d) => ms.extend([d.gate, d.up, d.down]),
+            Ffn::Moe(m) => ms.extend(m.shared()),
         }
         ms
     }
@@ -439,8 +463,9 @@ impl<'a> Layer<'a> {
             Mixer::Attention(a) => a.gpu = gpu,
             Mixer::DeltaNet(d) => d.gpu = gpu,
         }
-        if let Ffn::Dense(d) = &mut self.ffn {
-            d.gpu = gpu;
+        match &mut self.ffn {
+            Ffn::Dense(d) => d.gpu = gpu,
+            Ffn::Moe(m) => m.gpu = gpu,
         }
     }
 }
@@ -468,6 +493,48 @@ fn plan_gpu_layers(layers: &mut [Layer]) -> Option<usize> {
         n += 1;
     }
     Some(n)
+}
+
+/// VRAM kept free when sizing the hot-expert sets.
+const HOT_EXPERT_SLACK: usize = 128 << 20;
+
+/// Give each mixture-of-experts layer on the GPU a [`HotExperts`] set, all
+/// the same size, when `SSD_LLM_HOT_EXPERTS` asks for it: `auto` fills the
+/// VRAM the planned layers left free, `N` keeps up to N experts per layer.
+/// Off by default: on an RTX 5070 Laptop under Windows, a GPU round trip
+/// plus the uploads cost as much as the CPU computing the same experts from
+/// RAM (Qwen3-Coder-Next decoded at the same speed with or without). It
+/// may pay off where GPU calls are cheaper or the CPU is slower. Returns the
+/// size and the VRAM it may take, or `None` if no layer gets one.
+fn plan_hot_experts(layers: &mut [Layer], n_expert: usize) -> Option<(usize, usize)> {
+    let gpu = crate::cuda::CudaGpu::global()?;
+    let mut moes: Vec<&mut Moe> = layers
+        .iter_mut()
+        .filter_map(|l| match &mut l.ffn {
+            Ffn::Moe(m) if m.gpu => Some(&mut **m),
+            _ => None,
+        })
+        .collect();
+    let first = moes.first()?;
+    let probe = first.expert(0);
+    if !probe.iter().all(|m| crate::cuda::has_quant_kernel(m.dtype)) {
+        return None;
+    }
+    let expert_bytes: usize = probe.iter().map(|m| m.gpu().data.len()).sum();
+    let fits = gpu.cache_room().saturating_sub(HOT_EXPERT_SLACK) / (moes.len() * expert_bytes);
+    let setting = std::env::var("SSD_LLM_HOT_EXPERTS").ok()?;
+    let capacity = match setting.trim() {
+        "auto" => fits,
+        n => n.parse().ok()?,
+    }
+    .min(n_expert);
+    if capacity == 0 {
+        return None;
+    }
+    for m in &mut moes {
+        m.hot = Some(std::sync::Mutex::new(HotExperts::new(n_expert, capacity)));
+    }
+    Some((capacity, capacity * expert_bytes * moes.len()))
 }
 
 pub struct Qwen3Next<'a> {
@@ -752,7 +819,7 @@ impl<'a> Qwen3Next<'a> {
                 post_norm: norm(&n("post_attention_norm.weight"), &n("hc_ffn"), true)?,
                 mixer,
                 ffn: if c.n_expert > 0 {
-                    Ffn::Moe(Moe {
+                    Ffn::Moe(Box::new(Moe {
                         router: mat(&n("ffn_gate_inp.weight"), e, c.n_expert)?,
                         gate_exps: mat(&n("ffn_gate_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
                         up_exps: mat(&n("ffn_up_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
@@ -761,7 +828,9 @@ impl<'a> Qwen3Next<'a> {
                         up_sh: mat(&n("ffn_up_shexp.weight"), e, c.n_ff_shexp)?,
                         down_sh: mat(&n("ffn_down_shexp.weight"), c.n_ff_shexp, e)?,
                         sh_gate: vec(&n("ffn_gate_inp_shexp.weight"), e)?,
-                    })
+                        gpu: false,
+                        hot: None,
+                    }))
                 } else {
                     Ffn::Dense(Dense {
                         gate: mat(&n("ffn_gate.weight"), e, c.n_ff)?,
@@ -818,6 +887,18 @@ impl<'a> Qwen3Next<'a> {
                 "GPU/CPU split: layers 0..{n} on the GPU ({why}), {} on the CPU",
                 layers.len() - n
             );
+            // The output head is used for every token: it goes before the
+            // experts, which get the rest.
+            if let Some(gpu) = gpu_for(&[output]) {
+                gpu.ensure_resident(&[output.gpu()]);
+            }
+            if let Some((cap, bytes)) = plan_hot_experts(&mut layers, c.n_expert) {
+                println!(
+                    "Hot experts: up to {cap} of {} per layer kept in VRAM ({:.1} GB)",
+                    c.n_expert,
+                    bytes as f64 / 1e9
+                );
+            }
         }
 
         Ok(Self {
@@ -1062,46 +1143,165 @@ impl<'a> Qwen3Next<'a> {
     }
 
     fn moe(&self, l: &Moe, h: &[f32]) -> Result<Vec<f32>> {
-        let c = &self.cfg;
-        let (ff, e) = (c.n_ff_exp, c.n_embd);
-        let [mut probs, sh_g, sh_u] =
-            take3(matvec_many(&[(l.router, h), (l.gate_sh, h), (l.up_sh, h)])?);
+        let e = self.cfg.n_embd;
+        // The shared expert runs on the GPU with the layer, when planned
+        // there; routed experts run there when they are in the hot set.
+        let gpu = gpu_for(&l.shared()).filter(|_| l.gpu);
+        let (mut probs, sh_gu) = if gpu.is_some() {
+            (matvec_many(&[(l.router, h)])?.remove(0), None)
+        } else {
+            let [p, g, u] = take3(matvec_many(&[(l.router, h), (l.gate_sh, h), (l.up_sh, h)])?);
+            (p, Some((g, u)))
+        };
         let routes = self.route(&mut probs);
         let chosen: Vec<usize> = routes.iter().map(|&(x, _)| x).collect();
+        let hot_now: Vec<bool> = match (&gpu, &l.hot) {
+            (Some(_), Some(hot)) => {
+                let hot = hot.lock().expect("hot experts");
+                chosen.iter().map(|&x| hot.is_resident(x)).collect()
+            }
+            _ => vec![false; chosen.len()],
+        };
+        let on_gpu: Vec<usize> = (0..chosen.len()).filter(|&i| hot_now[i]).collect();
+        let on_cpu: Vec<usize> = (0..chosen.len()).filter(|&i| !hot_now[i]).collect();
 
-        let mut jobs = Vec::with_capacity(2 * chosen.len());
-        for &x in &chosen {
-            jobs.push((l.gate_exps.rows(x * ff, ff), h));
-            jobs.push((l.up_exps.rows(x * ff, ff), h));
+        // GPU and CPU experts at the same time. Outputs, indexed like
+        // `chosen`, then the shared expert's.
+        let mut outs: Vec<Option<Vec<f32>>> = vec![None; chosen.len() + 1];
+        let cpu_xs: Vec<usize> = on_cpu.iter().map(|&i| chosen[i]).collect();
+        let shared_cpu = sh_gu.as_ref().map(|(g, u)| (g.as_slice(), u.as_slice()));
+        let gpu_job = gpu.map(|gpu| {
+            let mut mats: Vec<[crate::cuda::QMatrix; 3]> = on_gpu
+                .iter()
+                .map(|&i| l.expert(chosen[i]).map(QMat::gpu))
+                .collect();
+            mats.push(l.shared().map(QMat::gpu));
+            (gpu, mats)
+        });
+        let (gpu_out, cpu_out) = crate::parallel::run_beside(
+            || {
+                let (gpu, mats) = gpu_job.as_ref()?;
+                let out = gpu.experts_q(mats, h);
+                // Uploads for the hot set overlap with the CPU's experts.
+                self.update_hot(gpu, l, std::slice::from_ref(&chosen), MAX_SWAPS);
+                out
+            },
+            || self.experts_cpu(l, &cpu_xs, h, shared_cpu),
+        );
+        let mut cpu_out = cpu_out?.into_iter();
+        for &i in &on_cpu {
+            outs[i] = cpu_out.next();
         }
-        let gu = matvec_many(&jobs)?;
-        let acts: Vec<Vec<f32>> = gu
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[g, u]| swiglu(g, u))
-            .collect();
-        let sh_act = swiglu(&sh_g, &sh_u);
-
-        let mut jobs: Vec<(QMat, &[f32])> = chosen
-            .iter()
-            .zip(&acts)
-            .map(|(&x, a)| (l.down_exps.rows(x * e, e), a.as_slice()))
-            .collect();
-        jobs.push((l.down_sh, &sh_act));
-        let outs = matvec_many(&jobs)?;
+        if sh_gu.is_some() {
+            outs[chosen.len()] = cpu_out.next();
+        }
+        match gpu_out {
+            Some(g) => {
+                let mut g = g.into_iter();
+                for &i in &on_gpu {
+                    outs[i] = g.next();
+                }
+                outs[chosen.len()] = g.next();
+            }
+            None if gpu.is_some() => {
+                // Something the GPU needed was not resident after all (or
+                // the backend failed): do its share on the CPU.
+                let xs: Vec<usize> = on_gpu.iter().map(|&i| chosen[i]).collect();
+                let [g, u] = take2(matvec_many(&[(l.gate_sh, h), (l.up_sh, h)])?);
+                let mut late = self.experts_cpu(l, &xs, h, Some((&g, &u)))?.into_iter();
+                for &i in &on_gpu {
+                    outs[i] = late.next();
+                }
+                outs[chosen.len()] = late.next();
+                if let Some(hot) = &l.hot {
+                    let mut hot = hot.lock().expect("hot experts");
+                    for &x in &xs {
+                        if !gpu.is_some_and(|g| g.is_resident(&l.expert(x).map(QMat::gpu))) {
+                            hot.evicted(x);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
 
         let mut y = vec![0.0; e];
         for (&(_, w), o) in routes.iter().zip(&outs) {
-            for (y, &o) in y.iter_mut().zip(o) {
+            for (y, &o) in y.iter_mut().zip(o.as_ref().expect("every expert computed")) {
                 *y += w * o;
             }
         }
         let g = sigmoid(dot(&l.sh_gate, h));
-        for (y, &o) in y.iter_mut().zip(outs.last().expect("shared expert output")) {
+        let shared = outs[chosen.len()].as_ref().expect("shared expert output");
+        for (y, &o) in y.iter_mut().zip(shared) {
             *y += g * o;
         }
         Ok(y)
+    }
+
+    /// The outputs of routed experts `xs` for input `h` (one vector), on the
+    /// CPU, followed by the shared expert's when `shared` holds its gate and
+    /// up projections.
+    fn experts_cpu(
+        &self,
+        l: &Moe,
+        xs: &[usize],
+        h: &[f32],
+        shared: Option<(&[f32], &[f32])>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut acts: Vec<Vec<f32>> = Vec::with_capacity(xs.len() + 1);
+        if !xs.is_empty() {
+            let mut jobs = Vec::with_capacity(2 * xs.len());
+            for &x in xs {
+                let [g, u, _] = l.expert(x);
+                jobs.push((g, h));
+                jobs.push((u, h));
+            }
+            let gu = matvec_many(&jobs)?;
+            acts.extend(gu.as_chunks::<2>().0.iter().map(|[g, u]| swiglu(g, u)));
+        }
+        let mut jobs: Vec<(QMat, &[f32])> = xs
+            .iter()
+            .zip(&acts)
+            .map(|(&x, a)| (l.expert(x)[2], a.as_slice()))
+            .collect();
+        let sh_act = shared.map(|(g, u)| swiglu(g, u));
+        if let Some(a) = &sh_act {
+            jobs.push((l.down_sh, a));
+        }
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        matvec_many(&jobs)
+    }
+
+    /// Record the experts each token in `chosen` was routed to, and bring up
+    /// to `max_swaps` of them into VRAM if they have become hot.
+    fn update_hot(
+        &self,
+        gpu: &crate::cuda::CudaGpu,
+        l: &Moe,
+        chosen: &[Vec<usize>],
+        max_swaps: usize,
+    ) {
+        let Some(hot) = &l.hot else {
+            return;
+        };
+        let mut hot = hot.lock().expect("hot experts");
+        let mut candidates = Vec::new();
+        for c in chosen {
+            hot.record(c);
+            candidates.extend_from_slice(c);
+        }
+        for swap in hot.plan(&candidates, max_swaps) {
+            if let Some(out) = swap.evict {
+                gpu.evict(&l.expert(out).map(QMat::gpu));
+                hot.evicted(out);
+            }
+            if gpu.ensure_resident(&l.expert(swap.admit).map(QMat::gpu)) {
+                hot.admitted(swap.admit);
+            }
+        }
     }
 
     /// L2-normalize the q and k heads of a conv output [q.., k.., v..] in
@@ -1405,10 +1605,17 @@ impl<'a> Qwen3Next<'a> {
 
         // Group the tokens by the experts they are routed to.
         let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); c.n_expert];
+        let mut chosen: Vec<Vec<usize>> = Vec::with_capacity(n);
         for (t, logits) in logits.chunks_exact_mut(c.n_expert).enumerate() {
-            for (x, w) in self.route(logits) {
+            let routes = self.route(logits);
+            chosen.push(routes.iter().map(|&(x, _)| x).collect());
+            for (x, w) in routes {
                 by_expert[x].push((t, w));
             }
+        }
+        // The prompt's experts warm the hot set for the reply.
+        if let Some(gpu) = gpu_for(&l.shared()).filter(|_| l.gpu) {
+            self.update_hot(gpu, l, &chosen, PROMPT_SWAPS);
         }
         let used: Vec<usize> = (0..c.n_expert)
             .filter(|&x| !by_expert[x].is_empty())
