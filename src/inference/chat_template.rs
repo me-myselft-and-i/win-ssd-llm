@@ -25,6 +25,8 @@ pub enum ChatTemplateFormat {
     Mistral,
     /// `<start_of_turn>role\ncontent<end_of_turn>`
     Gemma,
+    /// Gemma 4: `<|turn>role\ncontent<turn|>`, with a system turn
+    Gemma4,
     /// `<|user|>\ncontent<|end|>\n<|assistant|>\n`
     Phi3,
     /// No template — just concatenate message content
@@ -43,6 +45,8 @@ impl ChatTemplateFormat {
             ChatTemplateFormat::Llama2
         } else if t.contains("[inst]") {
             ChatTemplateFormat::Mistral
+        } else if t.contains("<|turn>") {
+            ChatTemplateFormat::Gemma4
         } else if t.contains("<start_of_turn>") {
             ChatTemplateFormat::Gemma
         } else if t.contains("<|user|>") {
@@ -79,6 +83,7 @@ impl ChatTemplateFormat {
             ChatTemplateFormat::Llama3 => vec!["<|eot_id|>".to_string()],
             ChatTemplateFormat::Mistral => vec!["</s>".to_string()],
             ChatTemplateFormat::Gemma => vec!["<end_of_turn>".to_string()],
+            ChatTemplateFormat::Gemma4 => vec!["<turn|>".to_string()],
             ChatTemplateFormat::Phi3 => vec!["<|end|>".to_string()],
             ChatTemplateFormat::Raw => vec![],
         }
@@ -93,6 +98,7 @@ pub fn format_chat(messages: &[ChatMessage], format: ChatTemplateFormat) -> Stri
         ChatTemplateFormat::Llama3 => format_llama3(messages),
         ChatTemplateFormat::Mistral => format_mistral(messages),
         ChatTemplateFormat::Gemma => format_gemma(messages),
+        ChatTemplateFormat::Gemma4 => format_gemma4(messages),
         ChatTemplateFormat::Phi3 => format_phi3(messages),
         ChatTemplateFormat::Raw => format_raw(messages),
     }
@@ -197,6 +203,22 @@ fn format_gemma(messages: &[ChatMessage]) -> String {
     prompt
 }
 
+/// Gemma 4's template without tools or thinking: each message trimmed, in
+/// a turn named `system`, `user` or `model`; tool results go in user turns.
+fn format_gemma4(messages: &[ChatMessage]) -> String {
+    let mut prompt = String::new();
+    for msg in messages {
+        let role = match msg.role {
+            Role::System => "system",
+            Role::User | Role::Tool => "user",
+            Role::Assistant => "model",
+        };
+        prompt.push_str(&format!("<|turn>{role}\n{}<turn|>\n", msg.content.trim()));
+    }
+    prompt.push_str("<|turn>model\n");
+    prompt
+}
+
 fn format_phi3(messages: &[ChatMessage]) -> String {
     let mut prompt = String::new();
     for msg in messages {
@@ -278,6 +300,11 @@ mod tests {
     #[test]
     fn test_gemma_format() {
         let msgs = make_messages();
+        let result = format_chat(&msgs, ChatTemplateFormat::Gemma4);
+        assert!(result.starts_with("<|turn>system\n"), "{result}");
+        assert!(result.contains("<turn|>\n<|turn>user\n"), "{result}");
+        assert!(result.ends_with("<turn|>\n<|turn>model\n"), "{result}");
+
         let result = format_chat(&msgs, ChatTemplateFormat::Gemma);
         assert!(result.contains("<start_of_turn>user"));
         assert!(result.contains("<end_of_turn>"));

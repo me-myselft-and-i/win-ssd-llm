@@ -184,6 +184,19 @@ ssd-llm serve qwen3.5:9b --port 8080
 - Multi-token prediction layers, if a file has them, are skipped.
 - Qwen3.5 9B Q4_K_M fits in 8 GB of VRAM: on an RTX 5070 Laptop it prefills at about 38 tok/s and generates at 16–23 tok/s (5 tok/s on the CPU alone).
 
+### Gemma 4 (`gemma4`)
+
+`run`, `chat` and `serve` run the dense Gemma 4 models (E2B, E4B, 12B, 31B), including by Ollama name. The prompt is wrapped in Gemma 4's turn template (`<|turn>user … <turn|>`) unless it already contains `<|turn>`, and `<bos>` is added when it's missing.
+
+```bash
+ssd-llm run nemotron-3.5-bolt:e4b --prompt "Explain mutexes in two sentences." --temperature 0
+```
+
+- Supported: sliding-window and full-attention layers with their own head sizes and RoPE settings, layers that share earlier layers' keys and values, per-layer embeddings, and the logit soft-cap. Follows llama.cpp's `src/models/gemma4.cpp`.
+- Not supported yet: the mixture-of-experts model (26B A4B), image and audio input, thinking mode (`<|think|>` is not added), tools, embeddings.
+- Checked against Ollama at temperature 0 on an E4B model (Nemotron 3.5 Bolt E4B, Q4_K_M): prompts tokenize identically, and the outputs match token for token except where the two best tokens are nearly tied in both engines.
+- Speed on an RTX 5070 Laptop: about 50 tok/s prefill and 14–18 tok/s generation (7 tok/s on the CPU alone). Ollama runs the same model at 120–160 tok/s, because it runs each token through the whole model on the GPU; here each layer's projections run on the GPU but norms, RoPE and attention run on the CPU, which costs about six GPU round trips per layer.
+
 ## Quick Start
 
 ```bash

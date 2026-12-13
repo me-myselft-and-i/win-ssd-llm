@@ -62,7 +62,7 @@ struct ModelContext {
     gguf: GgufFile,
     model_name: String,
     model_path: PathBuf,
-    /// Set for a Qwen3-Next model, which has its own forward pass and
+    /// Set for a Qwen3-Next or Gemma 4 model, which has its own forward pass and
     /// tokenizer; `gguf` then only describes the model.
     qwen: Option<qwen3next::Session<'static>>,
     /// Everything generation changes. Held for a whole request, so requests
@@ -145,7 +145,7 @@ impl ModelContext {
                 config,
             )?));
         };
-        let tokens = session.tokenizer.encode(prompt);
+        let tokens = session.tokenize_prompt(prompt);
         let cache = &mut engine.conversations;
         let from = cache.take_best(&tokens);
         let gen = session
@@ -216,7 +216,7 @@ impl TokenStream<'_> {
 }
 
 /// Error message for the embedding endpoints, which Qwen3-Next can't serve.
-const QWEN_NO_EMBEDDINGS: &str = "embeddings are not supported for Qwen3-Next models";
+const QWEN_NO_EMBEDDINGS: &str = "embeddings are not supported for Qwen3-Next and Gemma 4 models";
 
 /// How long to wait for each read of a request before dropping the client.
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -647,9 +647,11 @@ fn handle_metrics(stream: &mut TcpStream, ctx: &Arc<ModelContext>) -> Result<()>
 fn handle_generate(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &str) -> Result<()> {
     let mut prompt = extract_json_string(body, "prompt").unwrap_or_default();
     // Ollama applies the model's template unless the request is raw.
-    if ctx.qwen.is_some() && !extract_json_bool(body, "raw").unwrap_or(false) {
-        let system = extract_json_string(body, "system");
-        prompt = qwen3next::chat_prompt(system.as_deref(), &prompt);
+    if let Some(session) = ctx.qwen.as_ref() {
+        if !extract_json_bool(body, "raw").unwrap_or(false) {
+            let system = extract_json_string(body, "system");
+            prompt = session.template.prompt(system.as_deref(), &prompt);
+        }
     }
     let max_tokens = extract_json_number(body, "num_predict").unwrap_or(128) as usize;
     let temperature = extract_json_float(body, "temperature").unwrap_or(0.7);
@@ -771,8 +773,8 @@ fn handle_generate_streaming(
 
 fn handle_chat(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &str) -> Result<()> {
     let messages = extract_chat_messages(body);
-    let prompt = if ctx.qwen.is_some() && !messages.is_empty() {
-        format_chat(&messages, ChatTemplateFormat::ChatML)
+    let prompt = if let Some(session) = ctx.qwen.as_ref().filter(|_| !messages.is_empty()) {
+        format_chat(&messages, session.template.format())
     } else {
         extract_last_message_content(body).unwrap_or_default()
     };
@@ -915,12 +917,12 @@ fn handle_openai_chat(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &st
         format!("{}{}{}", base, tools_section, tool_results_section)
     } else {
         // Detect template from model name
-        let (model_name, is_qwen) = (ctx.model_name.clone(), ctx.qwen.is_some());
+        let model_name = ctx.model_name.clone();
         let template_name = extract_json_string(body, "chat_template");
         let format = if let Some(ref tmpl) = template_name {
             ChatTemplateFormat::from_gguf_template(tmpl)
-        } else if is_qwen {
-            ChatTemplateFormat::ChatML
+        } else if let Some(session) = &ctx.qwen {
+            session.template.format()
         } else {
             ChatTemplateFormat::from_model_name(&model_name)
         };
