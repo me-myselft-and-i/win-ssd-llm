@@ -1,21 +1,32 @@
 //! GPT-2 style byte-level BPE (`tokenizer.ggml.model = "gpt2"`), as used by
-//! Qwen and many other model families.
+//! Qwen and many other model families, and Gemma 4's SentencePiece-style
+//! BPE (`gemma4`).
 //!
 //! Encoding: special tokens (control and user-defined, e.g. `<|im_start|>`)
 //! are matched verbatim first. The text between them is split by the
 //! model's pre-tokenizer, each piece's UTF-8 bytes are mapped to printable
 //! characters (the GPT-2 byte table), and merges are applied by rank.
+//!
+//! Gemma 4 instead replaces spaces with `▁`, splits only between runs of
+//! newlines and other text, and merges characters. A character no token
+//! covers becomes its bytes' `<0xXX>` tokens.
 
 use crate::model::gguf::MetadataValue;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
 
 /// GGUF token types that are never produced by BPE merges.
 const TOKEN_TYPE_CONTROL: i64 = 3;
 const TOKEN_TYPE_USER_DEFINED: i64 = 4;
+/// SentencePiece byte-fallback tokens such as `<0x0A>`.
+const TOKEN_TYPE_BYTE: i64 = 6;
+
+/// SentencePiece's stand-in for a space.
+const SPACE: char = '\u{2581}';
 
 pub struct ByteBpeTokenizer {
     id_to_token: Vec<String>,
+    token_to_id: HashMap<String, u32>,
     /// (left, right) → (rank, merged id)
     merges: HashMap<(u32, u32), (u32, u32)>,
     /// Special tokens matched verbatim in the input, longest first.
@@ -23,6 +34,8 @@ pub struct ByteBpeTokenizer {
     is_special: Vec<bool>,
     byte_to_id: [u32; 256],
     char_to_byte: HashMap<char, u8>,
+    /// Gemma 4: the byte each `<0xXX>` token stands for.
+    id_to_byte: HashMap<u32, u8>,
     pub eos_id: u32,
     pre: PreTokenizer,
 }
@@ -33,24 +46,29 @@ enum PreTokenizer {
     Qwen2,
     /// Qwen3.5's rule: Qwen2's, with combining marks counted as letters.
     Qwen35,
+    /// Gemma 4: not byte-level; see the module docs.
+    Gemma4,
 }
 
 impl ByteBpeTokenizer {
-    /// Build from GGUF tokenizer metadata. The `qwen2` and `qwen35`
-    /// pre-tokenizers are implemented.
+    /// Build from GGUF tokenizer metadata. Byte-level BPE with the `qwen2`
+    /// and `qwen35` pre-tokenizers, and Gemma 4's BPE, are implemented.
     pub fn from_metadata(meta: &HashMap<String, MetadataValue>) -> Result<Self> {
         let model = meta.get("tokenizer.ggml.model").and_then(|v| v.as_string());
-        if model != Some("gpt2") {
-            bail!("tokenizer model {model:?} is not byte-level BPE (gpt2)");
-        }
-        let pre = meta
-            .get("tokenizer.ggml.pre")
-            .and_then(|v| v.as_string())
-            .unwrap_or("default");
-        let pre = match pre {
-            "qwen2" => PreTokenizer::Qwen2,
-            "qwen35" => PreTokenizer::Qwen35,
-            _ => bail!("pre-tokenizer '{pre}' is not supported (only qwen2 and qwen35)"),
+        let pre = match model {
+            Some("gpt2") => {
+                let pre = meta
+                    .get("tokenizer.ggml.pre")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or("default");
+                match pre {
+                    "qwen2" => PreTokenizer::Qwen2,
+                    "qwen35" => PreTokenizer::Qwen35,
+                    _ => bail!("pre-tokenizer '{pre}' is not supported (only qwen2 and qwen35)"),
+                }
+            }
+            Some("gemma4") => PreTokenizer::Gemma4,
+            _ => bail!("tokenizer model {model:?} is not supported (gpt2 or gemma4)"),
         };
         let strings = |key: &str| -> Result<Vec<String>> {
             match meta.get(key) {
@@ -71,30 +89,50 @@ impl ByteBpeTokenizer {
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u32())
             .context("GGUF metadata has no tokenizer.ggml.eos_token_id")?;
-        let mut tok = Self::new(tokens, &types, &merges, eos_id)?;
-        tok.pre = pre;
-        Ok(tok)
+        Self::new(tokens, &types, &merges, eos_id, pre)
     }
 
-    fn new(tokens: Vec<String>, types: &[i64], merges: &[String], eos_id: u32) -> Result<Self> {
+    fn new(
+        tokens: Vec<String>,
+        types: &[i64],
+        merges: &[String],
+        eos_id: u32,
+        pre: PreTokenizer,
+    ) -> Result<Self> {
         let token_to_id: HashMap<&str, u32> = tokens
             .iter()
             .enumerate()
             .map(|(i, t)| (t.as_str(), i as u32))
             .collect();
 
-        let byte_chars = byte_to_char_table();
         let mut byte_to_id = [0u32; 256];
-        for (b, c) in byte_chars.iter().enumerate() {
-            byte_to_id[b] = *token_to_id
-                .get(c.to_string().as_str())
-                .with_context(|| format!("vocabulary has no token for byte {b:#04x}"))?;
+        let mut char_to_byte = HashMap::new();
+        let mut id_to_byte = HashMap::new();
+        if pre == PreTokenizer::Gemma4 {
+            for (b, slot) in byte_to_id.iter_mut().enumerate() {
+                let id = *token_to_id
+                    .get(format!("<0x{b:02X}>").as_str())
+                    .with_context(|| format!("vocabulary has no token <0x{b:02X}>"))?;
+                ensure!(
+                    types.get(id as usize).is_none_or(|&t| t == TOKEN_TYPE_BYTE),
+                    "token <0x{b:02X}> is not a byte token"
+                );
+                *slot = id;
+                id_to_byte.insert(id, b as u8);
+            }
+        } else {
+            let byte_chars = byte_to_char_table();
+            for (b, c) in byte_chars.iter().enumerate() {
+                byte_to_id[b] = *token_to_id
+                    .get(c.to_string().as_str())
+                    .with_context(|| format!("vocabulary has no token for byte {b:#04x}"))?;
+            }
+            char_to_byte = byte_chars
+                .iter()
+                .enumerate()
+                .map(|(b, &c)| (c, b as u8))
+                .collect();
         }
-        let char_to_byte = byte_chars
-            .iter()
-            .enumerate()
-            .map(|(b, &c)| (c, b as u8))
-            .collect();
 
         let mut merge_map = HashMap::with_capacity(merges.len());
         for (rank, m) in merges.iter().enumerate() {
@@ -126,16 +164,22 @@ impl ByteBpeTokenizer {
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
         specials.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
+        let token_to_id = token_to_id
+            .into_iter()
+            .map(|(t, i)| (t.to_string(), i))
+            .collect();
 
         Ok(Self {
             id_to_token: tokens,
+            token_to_id,
             merges: merge_map,
             specials,
             is_special,
             byte_to_id,
             char_to_byte,
+            id_to_byte,
             eos_id,
-            pre: PreTokenizer::Qwen2,
+            pre,
         })
     }
 
@@ -149,12 +193,7 @@ impl ByteBpeTokenizer {
             .iter()
             .find(|(t, _)| t == text)
             .map(|&(_, id)| id)
-            .or_else(|| {
-                self.id_to_token
-                    .iter()
-                    .position(|t| t == text)
-                    .map(|i| i as u32)
-            })
+            .or_else(|| self.token_to_id.get(text).copied())
     }
 
     /// Encode `text`, recognizing special tokens written in it.
@@ -172,12 +211,14 @@ impl ByteBpeTokenizer {
                 Some((at, len, id)) => (&rest[..at], Some((len, id, at))),
                 None => (rest, None),
             };
-            let pieces = match self.pre {
-                PreTokenizer::Qwen2 => split_qwen2(plain),
-                PreTokenizer::Qwen35 => split_qwen35(plain),
-            };
-            for piece in pieces {
-                self.bpe(piece.as_bytes(), &mut ids);
+            match self.pre {
+                PreTokenizer::Qwen2 => split_qwen2(plain)
+                    .into_iter()
+                    .for_each(|p| self.bpe(p.as_bytes(), &mut ids)),
+                PreTokenizer::Qwen35 => split_qwen35(plain)
+                    .into_iter()
+                    .for_each(|p| self.bpe(p.as_bytes(), &mut ids)),
+                PreTokenizer::Gemma4 => self.encode_gemma4(plain, &mut ids),
             }
             match special {
                 Some((len, id, at)) => {
@@ -206,6 +247,57 @@ impl ByteBpeTokenizer {
         out.extend(syms);
     }
 
+    /// Gemma 4: spaces become `▁`, and runs of newlines and runs of other
+    /// text are merged separately. A run of newlines that is a token is
+    /// taken whole (as llama.cpp does).
+    fn encode_gemma4(&self, text: &str, out: &mut Vec<u32>) {
+        let text = text.replace(' ', &SPACE.to_string());
+        let mut rest = text.as_str();
+        while let Some(c) = rest.chars().next() {
+            let newlines = c == '\n';
+            let end = rest
+                .find(|ch: char| (ch == '\n') != newlines)
+                .unwrap_or(rest.len());
+            let (run, tail) = rest.split_at(end);
+            match self.token_to_id.get(run).filter(|_| newlines) {
+                Some(&id) => out.push(id),
+                None => self.bpe_chars(run, out),
+            }
+            rest = tail;
+        }
+    }
+
+    /// BPE over the characters of `text`; characters without a token, which
+    /// never merge, become their bytes' tokens.
+    fn bpe_chars(&self, text: &str, out: &mut Vec<u32>) {
+        let mut syms: Vec<std::result::Result<u32, &str>> = text
+            .char_indices()
+            .map(|(i, c)| {
+                let s = &text[i..i + c.len_utf8()];
+                self.token_to_id.get(s).copied().ok_or(s)
+            })
+            .collect();
+        loop {
+            let best = syms
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| match (w[0], w[1]) {
+                    (Ok(l), Ok(r)) => self.merges.get(&(l, r)).map(|&(rank, m)| (rank, i, m)),
+                    _ => None,
+                })
+                .min_by_key(|&(r, i, _)| (r, i));
+            let Some((_, i, merged)) = best else { break };
+            syms[i] = Ok(merged);
+            let _merged_away = syms.remove(i + 1);
+        }
+        for s in syms {
+            match s {
+                Ok(id) => out.push(id),
+                Err(c) => out.extend(c.bytes().map(|b| self.byte_to_id[b as usize])),
+            }
+        }
+    }
+
     /// The raw bytes a token stands for. Special tokens decode to their text.
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
         let Some(tok) = self.id_to_token.get(id as usize) else {
@@ -213,6 +305,12 @@ impl ByteBpeTokenizer {
         };
         if self.is_special[id as usize] {
             return tok.as_bytes().to_vec();
+        }
+        if self.pre == PreTokenizer::Gemma4 {
+            return match self.id_to_byte.get(&id) {
+                Some(&b) => vec![b],
+                None => tok.replace(SPACE, " ").into_bytes(),
+            };
         }
         let mut out = Vec::with_capacity(tok.len());
         for c in tok.chars() {
@@ -565,7 +663,50 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        ByteBpeTokenizer::new(tokens, &types, &merges, 263).unwrap()
+        ByteBpeTokenizer::new(tokens, &types, &merges, 263, PreTokenizer::Qwen2).unwrap()
+    }
+
+    /// A small Gemma 4-style vocabulary: `<0xXX>` byte tokens, a few
+    /// characters and merges, newline runs and a special token.
+    fn tiny_gemma() -> ByteBpeTokenizer {
+        let mut tokens: Vec<String> = vec!["<eos>".into(), "<|turn>".into()];
+        let mut types = vec![TOKEN_TYPE_CONTROL; 2];
+        for b in 0..=255u8 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(TOKEN_TYPE_BYTE);
+        }
+        for t in ["h", "i", "▁", "!", "\n", "\n\n", "hi", "▁hi", "é"] {
+            tokens.push(t.to_string());
+            types.push(1);
+        }
+        let merges: Vec<String> = ["h i", "▁ hi"].iter().map(|s| s.to_string()).collect();
+        ByteBpeTokenizer::new(tokens, &types, &merges, 0, PreTokenizer::Gemma4).unwrap()
+    }
+
+    #[test]
+    fn test_gemma4_spaces_newlines_and_byte_fallback() {
+        let tok = tiny_gemma();
+        let id = |t: &str| tok.token_id(t).unwrap();
+        // "▁hi" merges across the space; "\n\n" is one token; "z" has no
+        // token and falls back to its byte; "é" is a token of its own.
+        let ids = tok.encode("<|turn>hi hi\n\nz!é");
+        assert_eq!(
+            ids,
+            [
+                id("<|turn>"),
+                id("hi"),
+                id("▁hi"),
+                id("\n\n"),
+                id("<0x7A>"),
+                id("!"),
+                id("é")
+            ]
+        );
+        assert_eq!(tok.decode(&ids), "<|turn>hi hi\n\nz!é");
+        // A character without a token becomes all of its bytes.
+        let ids = tok.encode("ü");
+        assert_eq!(ids, [id("<0xC3>"), id("<0xBC>")]);
+        assert_eq!(tok.decode(&ids), "ü");
     }
 
     #[test]
@@ -632,6 +773,31 @@ mod real_vocab_tests {
         ] {
             let ids = tok.encode(text);
             eprintln!("{} tokens: {:?}", ids.len(), ids);
+            assert_eq!(tok.decode(&ids), text);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs SSD_LLM_GEMMA4_GGUF"]
+    fn test_gemma4_vocab_roundtrip() {
+        let Some(tok) = std::env::var("SSD_LLM_GEMMA4_GGUF").ok().map(|p| {
+            let g = crate::model::gguf::GgufFile::open(std::path::Path::new(&p)).unwrap();
+            ByteBpeTokenizer::from_metadata(&g.metadata).unwrap()
+        }) else {
+            eprintln!("SSD_LLM_GEMMA4_GGUF not set");
+            return;
+        };
+        for text in [
+            "<|turn>user\nWrite a short Python function that checks whether a number is prime, and explain how it works.<turn|>\n<|turn>model\n",
+            "def fib(n):\n    if n < 2:\n        return n\n\n\n    return fib(n - 1)\n",
+            "Unicode: héllo wörld, 日本語のテキスト, emoji 🚀🎉,  two  spaces\ttab",
+        ] {
+            let ids = tok.encode(text);
+            let pieces: Vec<String> = ids
+                .iter()
+                .map(|&i| String::from_utf8_lossy(&tok.token_bytes(i)).into_owned())
+                .collect();
+            eprintln!("{} tokens: {:?}\n{:?}", ids.len(), ids, pieces);
             assert_eq!(tok.decode(&ids), text);
         }
     }

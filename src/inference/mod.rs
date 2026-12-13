@@ -7,6 +7,7 @@ pub mod bpe_gpt2;
 pub mod chat_template;
 pub mod feed_forward;
 pub mod flash_attention;
+pub mod gemma4;
 pub mod gqa;
 pub mod grammar;
 pub mod h2o_cache;

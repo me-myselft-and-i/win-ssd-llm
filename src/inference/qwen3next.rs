@@ -14,8 +14,13 @@
 //! read still quantized from the memory-mapped GGUF files and only the
 //! experts the router picks are decoded. Follows llama.cpp's
 //! `src/models/qwen3next.cpp` and Hugging Face's `modeling_qwen3_next.py`.
+//!
+//! The state, checkpoints, sessions and command-line drivers here also run
+//! Gemma 4 (`gemma4`), whose layers are in `gemma4`; see [`Model`].
 
 use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
+use crate::inference::chat_template::ChatTemplateFormat;
+use crate::inference::gemma4::{self, Gemma4};
 use crate::inference::hot_experts::{HotExperts, MAX_SWAPS, PROMPT_SWAPS};
 use crate::inference::qmatmul::{matmul_many, matvec_many, project_cpu, QMat};
 use crate::inference::qwen4exp::{
@@ -33,8 +38,8 @@ use std::time::Instant;
 
 pub const ARCH: &str = "qwen3next";
 
-/// The architectures this module runs.
-pub const ARCHS: [&str; 4] = [ARCH, "qwen35", "qwen35moe", "qwen4exp"];
+/// The architectures this module runs (Gemma 4 through [`Model`]).
+pub const ARCHS: [&str; 5] = [ARCH, "qwen35", "qwen35moe", "qwen4exp", gemma4::ARCH];
 
 /// Whether a GGUF of architecture `arch` is run by this module.
 pub fn supports_arch(arch: &str) -> bool {
@@ -42,7 +47,7 @@ pub fn supports_arch(arch: &str) -> bool {
 }
 
 /// Prompt tokens processed together by `prefill`; bounds its memory use.
-const PREFILL_CHUNK: usize = 256;
+pub(super) const PREFILL_CHUNK: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -89,7 +94,7 @@ impl Config {
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
         let arch = g.architecture().to_string();
         ensure!(
-            supports_arch(&arch),
+            supports_arch(&arch) && arch != gemma4::ARCH,
             "architecture {arch} is not a Qwen3-Next variant"
         );
         let qwen4exp = arch == "qwen4exp";
@@ -554,12 +559,12 @@ pub struct Qwen3Next<'a> {
 #[derive(Default, Clone)]
 pub struct State {
     pub pos: usize,
-    layers: Vec<LayerState>,
-    ple: Option<PleState>,
+    pub(super) layers: Vec<LayerState>,
+    pub(super) ple: Option<PleState>,
 }
 
 #[derive(Clone)]
-enum LayerState {
+pub(super) enum LayerState {
     Attention {
         k: Vec<f32>,
         v: Vec<f32>,
@@ -920,19 +925,7 @@ impl<'a> Qwen3Next<'a> {
         from: Option<Checkpoint>,
         tokens: &[u32],
     ) -> Result<(State, Vec<f32>, usize)> {
-        ensure!(!tokens.is_empty(), "nothing to process");
-        if let Some(cp) = from.filter(|cp| cp.continues_into(tokens)) {
-            let reused = cp.tokens.len();
-            let mut state = cp.state;
-            let logits = match cp.logits {
-                Some(logits) if reused == tokens.len() => logits,
-                _ => self.prefill(&mut state, &tokens[reused..])?,
-            };
-            return Ok((state, logits, reused));
-        }
-        let mut state = self.new_state();
-        let logits = self.prefill(&mut state, tokens)?;
-        Ok((state, logits, 0))
+        resume_with(from, tokens, || self.new_state(), |s, t| self.prefill(s, t))
     }
 
     pub fn new_state(&self) -> State {
@@ -1743,7 +1736,7 @@ fn delta_rule_step(
 }
 
 /// The GPU, if there is one and it has kernels for every matrix in `ms`.
-fn gpu_for(ms: &[QMat]) -> Option<&'static crate::cuda::CudaGpu> {
+pub(super) fn gpu_for(ms: &[QMat]) -> Option<&'static crate::cuda::CudaGpu> {
     if !ms.iter().all(|m| crate::cuda::has_quant_kernel(m.dtype)) {
         return None;
     }
@@ -1753,7 +1746,7 @@ fn gpu_for(ms: &[QMat]) -> Option<&'static crate::cuda::CudaGpu> {
 /// Products of the matrices `ms` (all with the same `cols`) with the same
 /// `n` token-major inputs `x`; one token-major output per matrix. They run
 /// on the GPU when all of them can be kept in VRAM, else on the CPU.
-fn project(on_gpu: bool, ms: &[QMat], x: &[f32], n: usize) -> Result<Vec<Vec<f32>>> {
+pub(super) fn project(on_gpu: bool, ms: &[QMat], x: &[f32], n: usize) -> Result<Vec<Vec<f32>>> {
     if let Some(gpu) = gpu_for(ms).filter(|_| on_gpu) {
         let qs: Vec<_> = ms.iter().map(|m| m.gpu()).collect();
         if let Some(ys) = gpu.project_q(&qs, x, n) {
@@ -1797,7 +1790,7 @@ pub(super) fn rope_neox(x: &mut [f32], dims: usize, pos: usize, theta: f32) {
     }
 }
 
-fn softmax(x: &mut [f32]) {
+pub(super) fn softmax(x: &mut [f32]) {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0;
     for v in x.iter_mut() {
@@ -1833,6 +1826,157 @@ fn swiglu(g: &[f32], u: &[f32]) -> Vec<f32> {
 
 // ---------------------------------------------------------------------------
 // Command-line driver
+/// [`Qwen3Next::resume`] for a model given by its fresh state and prefill.
+fn resume_with(
+    from: Option<Checkpoint>,
+    tokens: &[u32],
+    new_state: impl FnOnce() -> State,
+    prefill: impl Fn(&mut State, &[u32]) -> Result<Vec<f32>>,
+) -> Result<(State, Vec<f32>, usize)> {
+    ensure!(!tokens.is_empty(), "nothing to process");
+    if let Some(cp) = from.filter(|cp| cp.continues_into(tokens)) {
+        let reused = cp.tokens.len();
+        let mut state = cp.state;
+        let logits = match cp.logits {
+            Some(logits) if reused == tokens.len() => logits,
+            _ => prefill(&mut state, &tokens[reused..])?,
+        };
+        return Ok((state, logits, reused));
+    }
+    let mut state = new_state();
+    let logits = prefill(&mut state, tokens)?;
+    Ok((state, logits, 0))
+}
+
+/// A model run by this module: the Qwen3-Next family or Gemma 4.
+pub enum Model<'a> {
+    Qwen(Box<Qwen3Next<'a>>),
+    Gemma4(Box<Gemma4<'a>>),
+}
+
+impl<'a> Model<'a> {
+    pub fn load(files: &'a SplitModel) -> Result<Self> {
+        Ok(if files.gguf.architecture() == gemma4::ARCH {
+            Self::Gemma4(Box::new(Gemma4::load(files)?))
+        } else {
+            Self::Qwen(Box::new(Qwen3Next::load(files)?))
+        })
+    }
+
+    pub fn new_state(&self) -> State {
+        match self {
+            Self::Qwen(m) => m.new_state(),
+            Self::Gemma4(m) => m.new_state(),
+        }
+    }
+
+    pub fn prefill(&self, state: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
+        match self {
+            Self::Qwen(m) => m.prefill(state, tokens),
+            Self::Gemma4(m) => m.prefill(state, tokens),
+        }
+    }
+
+    pub fn forward(
+        &self,
+        state: &mut State,
+        token: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        match self {
+            Self::Qwen(m) => m.forward(state, token, want_logits),
+            Self::Gemma4(m) => m.forward(state, token, want_logits),
+        }
+    }
+
+    /// See [`Qwen3Next::resume`].
+    pub fn resume(
+        &self,
+        from: Option<Checkpoint>,
+        tokens: &[u32],
+    ) -> Result<(State, Vec<f32>, usize)> {
+        resume_with(from, tokens, || self.new_state(), |s, t| self.prefill(s, t))
+    }
+}
+
+/// How a model's prompts are written: ChatML for Qwen, turns for Gemma 4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Template {
+    ChatMl,
+    Gemma4,
+}
+
+impl Template {
+    pub fn for_arch(arch: &str) -> Self {
+        if arch == gemma4::ARCH {
+            Self::Gemma4
+        } else {
+            Self::ChatMl
+        }
+    }
+
+    /// One complete turn; `role` is `system`, `user` or `assistant`.
+    pub fn turn(self, role: &str, text: &str) -> String {
+        match self {
+            Self::ChatMl => chatml_turn(role, text),
+            Self::Gemma4 => {
+                let role = if role == "assistant" { "model" } else { role };
+                format!("<|turn>{role}\n{}<turn|>\n", text.trim())
+            }
+        }
+    }
+
+    /// What starts the model's reply.
+    pub fn reply_start(self) -> &'static str {
+        match self {
+            Self::ChatMl => "<|im_start|>assistant\n",
+            Self::Gemma4 => "<|turn>model\n",
+        }
+    }
+
+    /// What closes the model's reply.
+    pub fn reply_end(self) -> &'static str {
+        match self {
+            Self::ChatMl => "<|im_end|>\n",
+            Self::Gemma4 => "<turn|>\n",
+        }
+    }
+
+    /// Tokens that end a reply, besides the end-of-text token.
+    fn stop_tokens(self) -> &'static [&'static str] {
+        match self {
+            Self::ChatMl => &["<|im_end|>", "<|endoftext|>"],
+            Self::Gemma4 => &["<turn|>", "<eos>"],
+        }
+    }
+
+    /// The prompt for one user message, ready for the reply. A prompt that
+    /// already contains the template's turn marker is used as it is.
+    pub fn prompt(self, system: Option<&str>, prompt: &str) -> String {
+        let marker = match self {
+            Self::ChatMl => "<|im_start|>",
+            Self::Gemma4 => "<|turn>",
+        };
+        if prompt.contains(marker) {
+            return prompt.to_string();
+        }
+        let system = system.map(|s| self.turn("system", s)).unwrap_or_default();
+        format!(
+            "{system}{}{}",
+            self.turn("user", prompt),
+            self.reply_start()
+        )
+    }
+
+    /// The same format, for formatting a whole conversation.
+    pub fn format(self) -> ChatTemplateFormat {
+        match self {
+            Self::ChatMl => ChatTemplateFormat::ChatML,
+            Self::Gemma4 => ChatTemplateFormat::Gemma4,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 /// What generation produced, for the summary line.
@@ -1845,26 +1989,54 @@ pub struct GenStats {
 }
 
 pub struct Session<'a> {
-    pub model: Qwen3Next<'a>,
+    pub model: Model<'a>,
     pub tokenizer: ByteBpeTokenizer,
+    pub template: Template,
     stop: Vec<u32>,
+    /// A token every prompt must start with (Gemma 4's `<bos>`).
+    bos: Option<u32>,
 }
 
 impl<'a> Session<'a> {
     pub fn new(files: &'a SplitModel) -> Result<Self> {
-        let model = Qwen3Next::load(files)?;
+        let model = Model::load(files)?;
         let tokenizer = ByteBpeTokenizer::from_metadata(&files.gguf.metadata)?;
+        let template = Template::for_arch(files.gguf.architecture());
         let mut stop = vec![tokenizer.eos_id];
         stop.extend(
-            ["<|im_end|>", "<|endoftext|>"]
+            template
+                .stop_tokens()
                 .iter()
                 .filter_map(|t| tokenizer.token_id(t)),
         );
+        // llama.cpp always starts a Gemma 4 prompt with <bos>.
+        let bos = match template {
+            Template::Gemma4 => files
+                .gguf
+                .metadata
+                .get("tokenizer.ggml.bos_token_id")
+                .and_then(|v| v.as_u32()),
+            Template::ChatMl => None,
+        };
         Ok(Self {
             model,
             tokenizer,
+            template,
             stop,
+            bos,
         })
+    }
+
+    /// Tokens of a prompt that starts a conversation: with the model's
+    /// beginning-of-text token in front, if it needs one and lacks it.
+    pub fn tokenize_prompt(&self, text: &str) -> Vec<u32> {
+        let mut tokens = self.tokenizer.encode(text);
+        if let Some(bos) = self.bos {
+            if tokens.first() != Some(&bos) {
+                tokens.insert(0, bos);
+            }
+        }
+        tokens
     }
 
     /// Feed `tokens` and get a [`Generation`] that yields the reply one
@@ -2137,14 +2309,7 @@ impl StopSequences {
 /// The ChatML prompt for one user message, ready for the assistant's reply.
 /// A prompt that already contains `<|im_start|>` is used as it is.
 pub fn chat_prompt(system: Option<&str>, prompt: &str) -> String {
-    if prompt.contains("<|im_start|>") {
-        return prompt.to_string();
-    }
-    let system = system.map(|s| chatml_turn("system", s)).unwrap_or_default();
-    format!(
-        "{system}{}<|im_start|>assistant\n",
-        chatml_turn("user", prompt)
-    )
+    Template::ChatMl.prompt(system, prompt)
 }
 
 fn chatml_turn(role: &str, text: &str) -> String {
@@ -2193,7 +2358,7 @@ pub fn run_prompt(
 ) -> Result<()> {
     let files = open(path)?;
     let session = Session::new(&files)?;
-    let tokens = session.tokenizer.encode(&chat_prompt(None, prompt));
+    let tokens = session.tokenize_prompt(&session.template.prompt(None, prompt));
     println!("\nPrompt: {prompt}\n---");
     let mut state = session.model.new_state();
     let mut stdout = std::io::stdout();
@@ -2214,9 +2379,9 @@ pub fn run_chat(
     let files = open(path)?;
     let session = Session::new(&files)?;
     let mut state = session.model.new_state();
-    let mut pending = system.map(|s| chatml_turn("system", s)).unwrap_or_default();
-    let newline = session.tokenizer.encode("\n");
-    let im_end = session.tokenizer.encode("<|im_end|>");
+    let tpl = session.template;
+    let mut pending = system.map(|s| tpl.turn("system", s)).unwrap_or_default();
+    let reply_end = session.tokenizer.encode(tpl.reply_end());
 
     println!("Chat started. Type /quit to exit.\n");
     let stdin = std::io::stdin();
@@ -2235,14 +2400,17 @@ pub fn run_chat(
         if line.trim().is_empty() {
             continue;
         }
-        pending.push_str(&chatml_turn("user", line));
-        pending.push_str("<|im_start|>assistant\n");
-        let tokens = session.tokenizer.encode(&pending);
+        pending.push_str(&tpl.turn("user", line));
+        pending.push_str(tpl.reply_start());
+        let tokens = if state.pos == 0 {
+            session.tokenize_prompt(&pending)
+        } else {
+            session.tokenizer.encode(&pending)
+        };
         pending.clear();
         let (_, stats) = session.generate(&mut state, &tokens, max_tokens, sampler, &mut stdout)?;
         // Close the assistant turn in the state, as the template would.
-        session.feed(&mut state, &im_end)?;
-        session.feed(&mut state, &newline)?;
+        session.feed(&mut state, &reply_end)?;
         println!();
         print_stats(&stats);
         println!();
