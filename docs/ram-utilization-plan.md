@@ -1,6 +1,6 @@
 # Plan: make better use of system RAM
 
-**Status:** items 1 and 2 done (2026-12-12); items 3–6 planned. Written 2026-12-12, after the Qwen3.5 GPU projections (#15) and QSA sparse attention (#19) landed.
+**Status:** items 1, 2 and 3 done (2026-12-12; 3 is opt-in); items 4–6 planned. Written 2026-12-12, after the Qwen3.5 GPU projections (#15) and QSA sparse attention (#19) landed.
 
 **Target machine:** 96 GB RAM, RTX 5070 Laptop with 8 GB VRAM (about 5.8 GB usable as weight cache), 16 cores, Windows 11. The ideas apply to any machine where RAM is much larger than VRAM.
 
@@ -75,6 +75,12 @@ ssd-llm was built to stream models that don't fit in RAM from the SSD. On a mach
 - Qwen3-Coder-Next decode improves clearly over the current 9.7 tok/s.
 - Output is unchanged within float tolerance.
 - The VRAM budget is respected alongside the projections already resident.
+
+**Result (done, opt-in):** `SSD_LLM_HOT_EXPERTS=auto|N` keeps up to N experts per layer in VRAM (`src/inference/hot_experts.rs`: decayed pick counts, an expert replaces the coldest resident one only when it leads it by a margin, at most 1 upload per layer per token and 8 per prompt). `moe` splits the routes, runs the resident experts plus the shared expert on the GPU with grouped kernels (`CudaGpu::experts_q`, three launches per 16 experts) on a helper thread, and the others on the CPU at the same time. Output is identical. Measured on Qwen3-Coder-Next, 200 tokens:
+- Only about 32 experts per layer fit beside the projections. They cover about 50% of picks: within a prompt usage is skewed, but only about 11% of the hot set carries over between prompts.
+- With 16 CPU threads it is neutral (13.8–14.2 vs 14.0–14.3 tok/s off), so it is off by default. With 8 threads it helps (14.5 vs 13.0).
+- Profiling it found the real costs: the rayon pool's wake-up (0.15–0.35 ms per call), a thread spawned per call, and one GPU launch per matrix. Fixing those took decode from 10.6 to 14.3 tok/s with hot experts off.
+- For item 4: only about 24 of the 48 GB of mapped files was in the working set during decode. Touching every page first raised decode from 13.0 to 14.6 tok/s, so preloading should help on its own.
 
 ### 4. Preload and keep the model in RAM
 

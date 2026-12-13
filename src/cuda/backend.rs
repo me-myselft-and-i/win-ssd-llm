@@ -8,7 +8,7 @@ use crate::model::gguf::GgmlType;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    DevicePtr, DeviceRepr, DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::collections::HashSet;
@@ -46,6 +46,19 @@ enum QFmt {
     Q5K,
     Q6K,
 }
+
+/// Most matrices in one grouped matvec launch (`GROUP_MAX` in kernels.cu).
+const GROUP_MAX: usize = 16;
+
+/// `GroupPtrs` in kernels.cu: the device addresses of a grouped matvec's
+/// weight matrices, passed to the kernel by value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GroupPtrs([u64; GROUP_MAX]);
+
+// SAFETY: plain old data with the same layout as the CUDA struct (16
+// pointers, 8 bytes each).
+unsafe impl DeviceRepr for GroupPtrs {}
 
 /// Kernel name suffixes, indexed by `QFmt as usize`.
 const QFMT_NAMES: [&str; 5] = ["q4_0", "q8_0", "q4_k", "q5_k", "q6_k"];
@@ -149,8 +162,8 @@ struct Inner {
     rope: CudaFunction,
     kv_store: CudaFunction,
     attn: CudaFunction,
-    /// `[matvec, matmul]` for each `QFmt`.
-    qkernels: Vec<[CudaFunction; 2]>,
+    /// `[matvec, matmul, gmatvec]` for each `QFmt`.
+    qkernels: Vec<[CudaFunction; 3]>,
     cache: WeightCache<DevWeight>,
     /// Tensors that overflow fp16; computed on the CPU so they are not
     /// re-converted on every call.
@@ -433,6 +446,114 @@ impl CudaGpu {
             Ok(Some(true))
         })
         .unwrap_or(false)
+    }
+
+    /// Bytes the weight cache can still take without evicting anything.
+    pub fn cache_room(&self) -> usize {
+        self.inner
+            .lock()
+            .map_or(0, |g| g.cache.budget_bytes() - g.cache.used_bytes())
+    }
+
+    /// Whether every matrix in `ms` is resident in VRAM now.
+    pub fn is_resident(&self, ms: &[QMatrix]) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|g| !g.failed && ms.iter().all(|m| g.cache.contains(&qmatrix_key(m))))
+    }
+
+    /// Drop the matrices in `ms` from VRAM, freeing their space.
+    pub fn evict(&self, ms: &[QMatrix]) {
+        self.run(|g| {
+            for m in ms {
+                g.cache.remove(&qmatrix_key(m));
+            }
+            Ok(Some(()))
+        });
+    }
+
+    /// SwiGLU experts applied to one input vector `x`: for each
+    /// `[gate, up, down]`, down × (silu(gate × x) ⊙ (up × x)). One upload
+    /// and one download for all of them. Nothing is uploaded: `None` unless
+    /// every matrix is already resident (see [`CudaGpu::ensure_resident`]).
+    pub fn experts_q(&self, experts: &[[QMatrix; 3]], x: &[f32]) -> Option<Vec<Vec<f32>>> {
+        let n_embd = x.len();
+        if experts.is_empty()
+            || !experts
+                .iter()
+                .all(|[g, u, d]| g.cols == n_embd && ffn_shapes_ok(g, u, d))
+        {
+            return None;
+        }
+        self.run(|g| {
+            if !experts
+                .iter()
+                .flatten()
+                .all(|m| g.cache.contains(&qmatrix_key(m)))
+            {
+                return Ok(None);
+            }
+            let mut keys = Vec::with_capacity(experts.len());
+            for [gate, up, down] in experts {
+                // All resident: this only marks them as in use.
+                let Some(ks) = g.resident_ffn(gate, up, down)? else {
+                    return Ok(None);
+                };
+                keys.push(ks);
+            }
+            // Experts whose three matrices have the same formats and shape
+            // run together: three launches per group instead of four per
+            // expert, which matters because each launch costs more than
+            // one small expert's arithmetic.
+            let fmts = |ks: &[WeightKey; 3]| -> Option<[QFmt; 3]> {
+                let f = |k| match g.dev(k) {
+                    DevWeight::Quant { fmt, .. } => Some(*fmt),
+                    _ => None,
+                };
+                Some([f(&ks[0])?, f(&ks[1])?, f(&ks[2])?])
+            };
+            let mut groups: Vec<(Option<[QFmt; 3]>, usize, Vec<usize>)> = Vec::new();
+            for (i, (ks, [gate, ..])) in keys.iter().zip(experts).enumerate() {
+                let key = (fmts(ks), gate.rows);
+                match groups
+                    .iter_mut()
+                    .find(|(f, n, v)| (*f, *n) == key && key.0.is_some() && v.len() < GROUP_MAX)
+                {
+                    Some((_, _, v)) => v.push(i),
+                    None => groups.push((key.0, key.1, vec![i])),
+                }
+            }
+            let x_dev = g.stream.clone_htod(x)?;
+            // SAFETY: each expert's down projection writes its slice in full.
+            let mut out = unsafe { g.stream.alloc::<f32>(experts.len() * n_embd) }?;
+            // Output slot of each expert, in group order.
+            let mut slot = vec![0; experts.len()];
+            let mut next = 0;
+            for (f, n_ff, members) in &groups {
+                let k = members.len();
+                for (j, &i) in members.iter().enumerate() {
+                    slot[i] = next + j;
+                }
+                let mut y = out.slice_mut(next * n_embd..(next + k) * n_embd);
+                next += k;
+                match f {
+                    Some(f) => {
+                        let ks: Vec<&[WeightKey; 3]> = members.iter().map(|&i| &keys[i]).collect();
+                        g.experts_dev(&ks, *f, &x_dev.slice(..), &mut y, *n_ff, n_embd)?;
+                    }
+                    None => {
+                        let i = members[0];
+                        g.ffn_dev(&keys[i], &x_dev.slice(..), &mut y, *n_ff, n_embd, 1)?;
+                    }
+                }
+            }
+            let y = g.stream.clone_dtoh(&out)?;
+            Ok(Some(
+                slot.iter()
+                    .map(|&s| y[s * n_embd..(s + 1) * n_embd].to_vec())
+                    .collect(),
+            ))
+        })
     }
 
     /// Several projections of the same inputs: for each matrix in `ms`
@@ -773,7 +894,7 @@ impl Inner {
                 Ok(())
             }
             DevWeight::Quant { buf, fmt } => {
-                let [matvec, matmul] = &self.qkernels[*fmt as usize];
+                let [matvec, matmul, _] = &self.qkernels[*fmt as usize];
                 let (f, cfg) = if n_tok == 1 {
                     (matvec, rows_cfg(out_dim))
                 } else {
@@ -854,6 +975,78 @@ impl Inner {
                 _ => None,
             },
         )
+    }
+
+    /// For each expert in `ks` (at most `GROUP_MAX`, all with formats `fmt`
+    /// and `n_ff` rows in gate and up): its row of `out` (k × n_embd) =
+    /// down × (silu(gate × x) ⊙ (up × x)), for one input vector `x`.
+    fn experts_dev(
+        &self,
+        ks: &[&[WeightKey; 3]],
+        fmt: [QFmt; 3],
+        x: &CudaView<f32>,
+        out: &mut CudaViewMut<f32>,
+        n_ff: usize,
+        n_embd: usize,
+    ) -> Result<(), DriverError> {
+        let k = ks.len();
+        // SAFETY: both are written in full by the gate/up projections.
+        let mut gy = unsafe { self.stream.alloc::<f32>(k * n_ff) }?;
+        let mut uy = unsafe { self.stream.alloc::<f32>(k * n_ff) }?;
+        let mats = |m: usize| -> Vec<&CudaSlice<u16>> {
+            ks.iter()
+                .map(|ks| match self.dev(&ks[m]) {
+                    DevWeight::Quant { buf, .. } => buf,
+                    _ => unreachable!("grouped experts are quantized"),
+                })
+                .collect()
+        };
+        self.launch_group(fmt[0], &mats(0), x, &mut gy.slice_mut(..), n_ff, n_embd, 0)?;
+        self.launch_group(fmt[1], &mats(1), x, &mut uy.slice_mut(..), n_ff, n_embd, 0)?;
+        self.launch_silu_mul(&mut gy, &uy, k * n_ff)?;
+        self.launch_group(fmt[2], &mats(2), &gy.slice(..), out, n_embd, n_ff, n_ff)
+    }
+
+    /// One matvec per matrix in `ws` (all `out_dim` × `in_dim` in `fmt`) in
+    /// one launch: matrix e reads `x[e * x_stride..]` and writes
+    /// `y[e * out_dim..]`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_group(
+        &self,
+        fmt: QFmt,
+        ws: &[&CudaSlice<u16>],
+        x: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
+        out_dim: usize,
+        in_dim: usize,
+        x_stride: usize,
+    ) -> Result<(), DriverError> {
+        let k = ws.len();
+        assert!((1..=GROUP_MAX).contains(&k));
+        assert!(x.len() >= (k - 1) * x_stride + in_dim && y.len() >= k * out_dim);
+        let mut ptrs = GroupPtrs([0; GROUP_MAX]);
+        // The guards make the stream wait for earlier writes to the weights;
+        // held until the launch is queued.
+        let mut guards = Vec::with_capacity(k);
+        for (p, w) in ptrs.0.iter_mut().zip(ws) {
+            let (ptr, guard) = w.device_ptr(&self.stream);
+            *p = ptr;
+            guards.push(guard);
+        }
+        let (out_i, in_i, xs_i) = (out_dim as i32, in_dim as i32, x_stride as i32);
+        let mut b = self.stream.launch_builder(&self.qkernels[fmt as usize][2]);
+        b.arg(&ptrs).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&xs_i);
+        let cfg = LaunchConfig {
+            grid_dim: (out_dim.div_ceil(ROWS_PER_BLOCK) as u32, k as u32, 1),
+            block_dim: (THREADS_PER_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: argument types and order match the `gmatvec_*` kernels;
+        // each of the k matrices holds out_dim rows of in_dim weights in
+        // `fmt`, and x and y are large enough (asserted above).
+        unsafe { b.launch(cfg) }?;
+        drop(guards);
+        Ok(())
     }
 
     /// out = down × (silu(gate × x) ⊙ (up × x)) for `nt` tokens, on device.
@@ -1538,7 +1731,13 @@ fn init_device() -> Result<CudaGpu, String> {
     let attn = load("attn_decode")?;
     let qkernels = QFMT_NAMES
         .iter()
-        .map(|n| Ok([load(&format!("matvec_{n}"))?, load(&format!("matmul_{n}"))?]))
+        .map(|n| {
+            Ok([
+                load(&format!("matvec_{n}"))?,
+                load(&format!("matmul_{n}"))?,
+                load(&format!("gmatvec_{n}"))?,
+            ])
+        })
         .collect::<Result<Vec<_>, String>>()?;
 
     let budget = env_usize("SSD_LLM_CUDA_VRAM_MB")
@@ -2061,6 +2260,81 @@ mod tests {
             );
             assert_close_scaled(&got, &want, &format!("FFN, {n_tok} tokens"));
         }
+    }
+
+    /// Experts in one call: two groups of the same formats (more than
+    /// `GROUP_MAX` of them, so the first splits), one expert with its own
+    /// formats and size (like a shared expert), and the outputs in the
+    /// order given. Nothing is uploaded by `experts_q` itself.
+    #[test]
+    fn test_cuda_experts_match_cpu() {
+        let Some(g) = gpu() else { return };
+        let n_embd = 512;
+        // (n_ff, gate/up type, down type) per expert.
+        let mut shapes = vec![(256, GgmlType::Q4K, GgmlType::Q6K); GROUP_MAX + 3];
+        shapes.insert(5, (512, GgmlType::Q8_0, GgmlType::Q5K));
+        let blobs: Vec<[Vec<u8>; 3]> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(n_ff, gu, d))| {
+                let seed = 100 + 3 * i as u64;
+                [
+                    random_quant_matrix(gu, n_ff, n_embd, seed),
+                    random_quant_matrix(gu, n_ff, n_embd, seed + 1),
+                    random_quant_matrix(d, n_embd, n_ff, seed + 2),
+                ]
+            })
+            .collect();
+        let experts: Vec<[QMatrix; 3]> = shapes
+            .iter()
+            .zip(&blobs)
+            .map(|(&(n_ff, gu, d), b)| {
+                [
+                    QMatrix {
+                        data: &b[0],
+                        dtype: gu,
+                        rows: n_ff,
+                        cols: n_embd,
+                    },
+                    QMatrix {
+                        data: &b[1],
+                        dtype: gu,
+                        rows: n_ff,
+                        cols: n_embd,
+                    },
+                    QMatrix {
+                        data: &b[2],
+                        dtype: d,
+                        rows: n_embd,
+                        cols: n_ff,
+                    },
+                ]
+            })
+            .collect();
+        let x = data(n_embd, 31);
+        assert!(g.experts_q(&experts, &x).is_none(), "nothing resident yet");
+        for e in &experts {
+            assert!(g.ensure_resident(e));
+        }
+        let got = g.experts_q(&experts, &x).expect("ran on GPU");
+        assert_eq!(got.len(), experts.len());
+        let dec = |m: &QMatrix| {
+            crate::model::dequant::dequantize(m.data, m.dtype, m.rows * m.cols).unwrap()
+        };
+        for (i, (e, y)) in experts.iter().zip(&got).enumerate() {
+            let want = crate::metal::compute::feed_forward_batched_f32_cpu(
+                &x,
+                1,
+                &dec(&e[0]),
+                &dec(&e[1]),
+                &dec(&e[2]),
+                n_embd,
+            );
+            assert_close_scaled(y, &want, &format!("expert {i}"));
+        }
+        g.evict(&experts[3]);
+        assert!(!g.is_resident(&experts[3]));
+        assert!(g.experts_q(&experts, &x).is_none(), "one evicted");
     }
 
     #[test]

@@ -267,15 +267,14 @@ struct FmtQ6_K {
     }
 };
 
-// Y[t][row] = W[row] . X[t] for the TT tokens of this block's tile.
+// Y[t][row] = W[row] . X[t] for the TT tokens of the tile starting at t0.
 // X is token-major (n_tok x in_dim), Y token-major (n_tok x out_dim).
 template <class F, int TT>
 __device__ __forceinline__ void qmatmul(const u8* __restrict__ W, const float* __restrict__ X,
                                         float* __restrict__ Y, int out_dim, int in_dim,
-                                        int n_tok) {
+                                        int n_tok, int t0) {
     int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
     int lane = threadIdx.x & 31;
-    int t0 = blockIdx.y * TT;
     if (row >= out_dim) return;
     int nt = min(TT, n_tok - t0);
     int nsb = in_dim >> 8;
@@ -309,18 +308,36 @@ __device__ __forceinline__ void qmatmul(const u8* __restrict__ W, const float* _
 // Tokens per tile in the batched quantized kernels.
 #define QTOK_TILE 8
 
+// Up to this many matrices in one grouped matvec launch.
+#define GROUP_MAX 16
+
+// The weight pointers of a grouped matvec, passed by value.
+struct GroupPtrs {
+    const u8* p[GROUP_MAX];
+};
+
 #define QUANT_KERNELS(NAME, FMT)                                                         \
     extern "C" __global__ void matvec_##NAME(const u8* __restrict__ W,                   \
                                              const float* __restrict__ X,                \
                                              float* __restrict__ Y, int out_dim,          \
                                              int in_dim, int n_tok) {                     \
-        qmatmul<FMT, 1>(W, X, Y, out_dim, in_dim, n_tok);                                \
+        qmatmul<FMT, 1>(W, X, Y, out_dim, in_dim, n_tok, blockIdx.y);                    \
     }                                                                                    \
     extern "C" __global__ void matmul_##NAME(const u8* __restrict__ W,                   \
                                              const float* __restrict__ X,                \
                                              float* __restrict__ Y, int out_dim,          \
                                              int in_dim, int n_tok) {                     \
-        qmatmul<FMT, QTOK_TILE>(W, X, Y, out_dim, in_dim, n_tok);                        \
+        qmatmul<FMT, QTOK_TILE>(W, X, Y, out_dim, in_dim, n_tok,                         \
+                                blockIdx.y * QTOK_TILE);                                  \
+    }                                                                                    \
+    /* One matvec per matrix in W, all the same shape: matrix e = blockIdx.y   */        \
+    /* reads X + e * x_stride and writes Y + e * out_dim.                      */        \
+    extern "C" __global__ void gmatvec_##NAME(GroupPtrs W, const float* __restrict__ X,  \
+                                              float* __restrict__ Y, int out_dim,         \
+                                              int in_dim, int x_stride) {                 \
+        int e = blockIdx.y;                                                              \
+        qmatmul<FMT, 1>(W.p[e], X + (size_t)e * x_stride, Y + (size_t)e * out_dim,       \
+                        out_dim, in_dim, 1, 0);                                          \
     }
 
 QUANT_KERNELS(q4_0, FmtQ4_0)

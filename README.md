@@ -142,6 +142,7 @@ cargo build --release --features cuda
 | `SSD_LLM_CUDA_DEVICE=N` | Use GPU number N (default 0) |
 | `SSD_LLM_CUDA_VRAM_MB=N` | Limit the VRAM weight cache to N MiB (default: free VRAM minus 1 GiB) |
 | `SSD_LLM_GPU_LAYERS=N` | Run at most the first N layers on the GPU (`--gpu-layers` overrides it) |
+| `SSD_LLM_HOT_EXPERTS=auto\|N` | Qwen3-Next MoE models: keep up to N often-used experts per layer in VRAM (`auto`: as many as fit). Off by default; see below |
 
 ### Qwen3-Next models (Qwen3-Coder-Next)
 
@@ -155,7 +156,7 @@ ssd-llm chat models/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf
 
 - The prompt is wrapped in the ChatML template unless it already contains `<|im_start|>`. `chat` keeps the conversation state between turns, so earlier turns are not reprocessed.
 - The model is 80B parameters with 3B active per token (512 experts, 10 used per token). Only the experts a token selects are read, straight from the memory-mapped files. Run it from an SSD, and with enough RAM for the OS to keep the files cached (about 48 GB for Q4_K_M) if you want speed after the first few tokens.
-- With the CUDA backend, the attention and DeltaNet projections, dense feed-forwards and the output head run on the GPU when their weights are Q4_0, Q8_0, Q4_K, Q5_K or Q6_K; the experts, the recurrent state updates and attention itself stay on the CPU. Layers get the GPU in order, as many as fit in VRAM or the `--gpu-layers` limit allows, and the split is printed when the model loads. Q4_K and Q6_K weights use AVX2 kernels on the CPU when it has AVX2 and FMA. `--memory-budget` and the layer cache don't apply.
+- With the CUDA backend, the attention and DeltaNet projections, dense feed-forwards and the output head run on the GPU when their weights are Q4_0, Q8_0, Q4_K, Q5_K or Q6_K; so does the shared expert of each MoE layer on the GPU. The routed experts, the recurrent state updates and attention itself stay on the CPU. With `SSD_LLM_HOT_EXPERTS=auto`, the experts the router picks most often are kept in VRAM and computed on the GPU while the CPU computes the others; it is off by default because on an 8 GB GPU with a 16-thread CPU it doesn't change the speed. Layers get the GPU in order, as many as fit in VRAM or the `--gpu-layers` limit allows, and the split is printed when the model loads. Q4_K and Q6_K weights use AVX2 kernels on the CPU when it has AVX2 and FMA. `--memory-budget` and the layer cache don't apply.
 - `serve` answers `/api/generate`, `/api/chat` and `/v1/chat/completions` with the ChatML template. It keeps the model state after recent prompts and replies (up to 2 GiB), so when a chat client resends the conversation with a new message, only the new part is processed. The recurrent layers can't be rewound, so this works when the earlier messages are unchanged; editing an older message processes the conversation again. Requests that run the model take turns; the others (`/api/tags`, `/api/ps`, `/health`, ...) are answered right away.
 - Not supported yet for this architecture: embeddings, speculative decoding, LoRA and grammars.
 
