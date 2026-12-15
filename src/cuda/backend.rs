@@ -13,6 +13,11 @@ use cudarc::driver::{
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
+
+#[path = "gemma4_gpu.rs"]
+mod gemma4_gpu;
+use gemma4_gpu::Gemma4Kernels;
+pub use gemma4_gpu::Gemma4Kv;
 use tracing::warn;
 
 const KERNELS: &str = include_str!("kernels.cu");
@@ -64,6 +69,15 @@ unsafe impl DeviceRepr for GroupPtrs {}
 const QFMT_NAMES: [&str; 5] = ["q4_0", "q8_0", "q4_k", "q5_k", "q6_k"];
 
 impl QFmt {
+    /// Output rows each warp of the single-token kernels (`matvec_*`,
+    /// `gmatvec_*`) computes: Q4K_ROWS in kernels.cu for Q4_K, else one.
+    fn rows_per_warp(self) -> usize {
+        match self {
+            Self::Q4K => 2,
+            _ => 1,
+        }
+    }
+
     fn of(dtype: GgmlType) -> Option<Self> {
         Some(match dtype {
             GgmlType::Q4_0 => Self::Q4_0,
@@ -162,6 +176,8 @@ struct Inner {
     rope: CudaFunction,
     kv_store: CudaFunction,
     attn: CudaFunction,
+    /// Gemma 4's decode (see `gemma4_gpu.rs`).
+    g4: Gemma4Kernels,
     /// `[matvec, matmul, gmatvec]` for each `QFmt`.
     qkernels: Vec<[CudaFunction; 3]>,
     cache: WeightCache<DevWeight>,
@@ -896,7 +912,7 @@ impl Inner {
             DevWeight::Quant { buf, fmt } => {
                 let [matvec, matmul, _] = &self.qkernels[*fmt as usize];
                 let (f, cfg) = if n_tok == 1 {
-                    (matvec, rows_cfg(out_dim))
+                    (matvec, rows_cfg(out_dim.div_ceil(fmt.rows_per_warp())))
                 } else {
                     (matmul, tiled_cfg(out_dim, n_tok, QTOK_TILE))
                 };
@@ -1037,7 +1053,11 @@ impl Inner {
         let mut b = self.stream.launch_builder(&self.qkernels[fmt as usize][2]);
         b.arg(&ptrs).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&xs_i);
         let cfg = LaunchConfig {
-            grid_dim: (out_dim.div_ceil(ROWS_PER_BLOCK) as u32, k as u32, 1),
+            grid_dim: (
+                out_dim.div_ceil(ROWS_PER_BLOCK * fmt.rows_per_warp()) as u32,
+                k as u32,
+                1,
+            ),
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1099,13 +1119,16 @@ impl Inner {
         let n_i = n as i32;
         let mut b = self.stream.launch_builder(&self.rms_norm);
         b.arg(x).arg(w).arg(y).arg(&n_i).arg(&eps);
+        // A long row gets more threads: one block's loads would otherwise
+        // be issued a few at a time.
+        let threads = if n >= 2048 { 1024 } else { THREADS_PER_BLOCK };
         let cfg = LaunchConfig {
             grid_dim: (nt as u32, 1, 1),
-            block_dim: (THREADS_PER_BLOCK, 1, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: argument types and order match `rms_norm_rows` (one
-        // 256-thread block per row); sizes checked above.
+        // SAFETY: argument types and order match `rms_norm_rows` (one block
+        // of at most 1024 threads per row); sizes checked above.
         unsafe { b.launch(cfg) }?;
         Ok(())
     }
@@ -1729,6 +1752,17 @@ fn init_device() -> Result<CudaGpu, String> {
     let rope = load("rope_pairs")?;
     let kv_store = load("kv_store")?;
     let attn = load("attn_decode")?;
+    let g4 = Gemma4Kernels {
+        gelu_mul: load("gelu_mul")?,
+        rms_plain: load("rms_norm_plain")?,
+        rope: load("rope_neox_freqs")?,
+        add_norm: load("add_norm_scale")?,
+        axpy: load("axpy")?,
+        softcap: load("softcap")?,
+        kv_store: load("kv_store_at")?,
+        attn_split: load("attn_split")?,
+        attn_combine: load("attn_combine")?,
+    };
     let qkernels = QFMT_NAMES
         .iter()
         .map(|n| {
@@ -1743,7 +1777,13 @@ fn init_device() -> Result<CudaGpu, String> {
     let budget = env_usize("SSD_LLM_CUDA_VRAM_MB")
         .map(|mb| mb << 20)
         .unwrap_or_else(|| free.saturating_sub(VRAM_RESERVE));
-    let stream = ctx.default_stream();
+    // All work goes to this one stream, in order, so cudarc's cross-stream
+    // event tracking would only add an event pair to every allocation. A
+    // created stream (unlike the legacy default one) can be captured into a
+    // CUDA graph, as the Gemma 4 decode does.
+    // SAFETY: no other stream of this context is ever used.
+    unsafe { ctx.disable_event_tracking() };
+    let stream = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
     let staging = Staging::new(&ctx)
         .map_err(|e| warn!("pinned staging buffers unavailable, uploads will be slower: {e}"))
         .ok();
@@ -1766,6 +1806,7 @@ fn init_device() -> Result<CudaGpu, String> {
             rope,
             kv_store,
             attn,
+            g4,
             qkernels,
             cache: WeightCache::new(budget),
             rejected: HashSet::new(),
@@ -2145,23 +2186,26 @@ mod tests {
     #[test]
     fn test_cuda_quantized_matmul_matches_cpu() {
         let Some(g) = gpu() else { return };
-        let (rows, cols) = (300, 1024);
-        for (i, dtype) in QUANT_TYPES.into_iter().enumerate() {
-            let data = random_quant_matrix(dtype, rows, cols, 40 + i as u64);
-            let m = QMatrix {
-                data: &data,
-                dtype,
-                rows,
-                cols,
-            };
-            for n_tok in [1, 5, 13] {
-                let xs = data_n(n_tok * cols, 7 + n_tok as u32);
-                let got = g.project_q(&[m], &xs, n_tok).expect("ran on GPU");
-                assert_close_scaled(
-                    &got[0],
-                    &qmatmul_cpu(&m, &xs, n_tok),
-                    &format!("{dtype:?}, {n_tok} tokens"),
-                );
+        // Odd row counts and odd superblock counts too: the single-token
+        // kernels take rows and superblocks in pairs.
+        for (rows, cols) in [(300, 1024), (301, 1280), (37, 256)] {
+            for (i, dtype) in QUANT_TYPES.into_iter().enumerate() {
+                let data = random_quant_matrix(dtype, rows, cols, 40 + i as u64);
+                let m = QMatrix {
+                    data: &data,
+                    dtype,
+                    rows,
+                    cols,
+                };
+                for n_tok in [1, 5, 13] {
+                    let xs = data_n(n_tok * cols, 7 + n_tok as u32);
+                    let got = g.project_q(&[m], &xs, n_tok).expect("ran on GPU");
+                    assert_close_scaled(
+                        &got[0],
+                        &qmatmul_cpu(&m, &xs, n_tok),
+                        &format!("{dtype:?}, {rows}x{cols}, {n_tok} tokens"),
+                    );
+                }
             }
         }
     }

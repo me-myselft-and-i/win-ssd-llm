@@ -79,6 +79,9 @@ pub struct WeightCache<B> {
     budget_bytes: usize,
     tick: u64,
     op: u64,
+    /// Entries dropped so far: while it is unchanged, every resident buffer
+    /// is where it was.
+    evictions: u64,
 }
 
 /// An entry is stale when it has not been touched for this many passes over
@@ -94,6 +97,7 @@ impl<B> WeightCache<B> {
             budget_bytes,
             tick: 0,
             op: 0,
+            evictions: 0,
         }
     }
 
@@ -114,6 +118,12 @@ impl<B> WeightCache<B> {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// How many entries have been dropped (by [`Self::remove`] or to make
+    /// room) so far.
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// Look up `key`, uploading with `upload` on a miss if it can be made to
@@ -158,6 +168,7 @@ impl<B> WeightCache<B> {
         match self.entries.remove(key) {
             Some(e) => {
                 self.used_bytes -= e.bytes;
+                self.evictions += 1;
                 true
             }
             None => false,
@@ -217,6 +228,7 @@ impl<B> WeightCache<B> {
             }
             if let Some(e) = self.entries.remove(&k) {
                 self.used_bytes -= e.bytes;
+                self.evictions += 1;
             }
         }
         true

@@ -195,7 +195,7 @@ ssd-llm run nemotron-3.5-bolt:e4b --prompt "Explain mutexes in two sentences." -
 - Supported: sliding-window and full-attention layers with their own head sizes and RoPE settings, layers that share earlier layers' keys and values, per-layer embeddings, and the logit soft-cap. Follows llama.cpp's `src/models/gemma4.cpp`.
 - Not supported yet: the mixture-of-experts model (26B A4B), image and audio input, thinking mode (`<|think|>` is not added), tools, embeddings.
 - Checked against Ollama at temperature 0 on an E4B model (Nemotron 3.5 Bolt E4B, Q4_K_M): prompts tokenize identically, and the outputs match token for token except where the two best tokens are nearly tied in both engines.
-- Speed on an RTX 5070 Laptop: about 50 tok/s prefill and 14–18 tok/s generation (7 tok/s on the CPU alone). Ollama runs the same model at 120–160 tok/s, because it runs each token through the whole model on the GPU; here each layer's projections run on the GPU but norms, RoPE and attention run on the CPU, which costs about six GPU round trips per layer.
+- When the whole model fits in VRAM, each generated token goes through every layer on the GPU in one upload, one replayed CUDA graph and one download. Speed on an RTX 5070 Laptop, E4B Q4_K_M, in the reduced power state the GPU settles into under sustained load: 40–48 tok/s generation (49 tok/s after a 1173-token prompt), against 70–96 tok/s for Ollama measured the same way; prefill 30–50 tok/s, depending on the GPU's clocks. On the CPU alone, generation runs at about 7 tok/s.
 
 ## Quick Start
 

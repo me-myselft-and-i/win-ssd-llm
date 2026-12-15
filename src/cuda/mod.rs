@@ -121,6 +121,54 @@ pub struct DecodeShape {
     pub eps: f32,
 }
 
+/// One Gemma 4 layer, as stored in the GGUF file, for
+/// [`CudaGpu::gemma4_decode`]. Norm weights are F32 tensors of one row.
+#[derive(Clone, Copy, Debug)]
+pub struct Gemma4Layer<'a> {
+    pub attn_norm: QMatrix<'a>,
+    pub q: QMatrix<'a>,
+    pub q_norm: QMatrix<'a>,
+    /// On a layer with its own cache: the key and value projections (the
+    /// key matrix again when the values are the keys) and the key norm.
+    pub kv: Option<[QMatrix<'a>; 3]>,
+    pub o: QMatrix<'a>,
+    pub post_attn_norm: QMatrix<'a>,
+    pub ffn_norm: QMatrix<'a>,
+    pub gate: QMatrix<'a>,
+    pub up: QMatrix<'a>,
+    pub down: QMatrix<'a>,
+    pub post_ffn_norm: QMatrix<'a>,
+    /// The per-layer embedding's input gate, projection and norm.
+    pub ple: Option<[QMatrix<'a>; 3]>,
+    pub out_scale: f32,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    /// Sliding-window attention (its cache is a ring of `window` rows).
+    pub swa: bool,
+    /// The layer whose cache it attends to (itself, if it has one).
+    pub kv_source: usize,
+}
+
+/// A whole Gemma 4 model for [`CudaGpu::gemma4_decode`].
+#[derive(Clone, Debug)]
+pub struct Gemma4Weights<'a> {
+    pub layers: Vec<Gemma4Layer<'a>>,
+    pub output_norm: QMatrix<'a>,
+    pub output: QMatrix<'a>,
+    /// The projection of the embedding to the per-layer inputs, and its
+    /// norm (one row of `n_embd_per_layer`).
+    pub ple: Option<[QMatrix<'a>; 2]>,
+    pub n_embd: usize,
+    pub n_embd_per_layer: usize,
+    pub eps: f32,
+    pub window: usize,
+    /// RoPE frequency of each rotated pair: full and sliding-window layers.
+    pub freqs: Vec<f64>,
+    pub freqs_swa: Vec<f64>,
+    pub softcap: Option<f32>,
+}
+
 /// Whether the GPU multiplies matrices of this type in their GGUF block
 /// layout (`matvec_<fmt>`/`matmul_<fmt>` in `kernels.cu`). Matrices of
 /// other types would be converted to fp16, which changes their values.
@@ -138,12 +186,25 @@ pub const MIN_GPU_ELEMENTS: usize = 1 << 16;
 #[cfg(feature = "cuda")]
 mod backend;
 #[cfg(feature = "cuda")]
-pub use backend::{CudaGpu, GpuKv};
+pub use backend::{CudaGpu, Gemma4Kv, GpuKv};
 
 /// Without CUDA there is no copy of the KV cache to keep.
 #[cfg(not(feature = "cuda"))]
 #[derive(Default)]
 pub struct GpuKv;
+
+/// Without CUDA there is no copy of a Gemma 4 cache to keep.
+#[cfg(not(feature = "cuda"))]
+#[derive(Default)]
+pub struct Gemma4Kv;
+
+#[cfg(not(feature = "cuda"))]
+impl Gemma4Kv {
+    /// The state whose caches it holds: none without CUDA.
+    pub fn state_id(&self) -> u64 {
+        0
+    }
+}
 
 #[cfg(not(feature = "cuda"))]
 mod stub {
@@ -265,6 +326,20 @@ mod stub {
             _: usize,
         ) -> bool {
             false
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn gemma4_decode(
+            &self,
+            _: &super::Gemma4Weights,
+            _: &mut super::Gemma4Kv,
+            _: u64,
+            _: &mut [(&mut Vec<f32>, &mut Vec<f32>)],
+            _: &[f32],
+            _: &[f32],
+            _: usize,
+            _: bool,
+        ) -> Option<Option<Vec<f32>>> {
+            None
         }
     }
 }
