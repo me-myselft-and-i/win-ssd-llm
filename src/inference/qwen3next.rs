@@ -20,7 +20,8 @@
 //! `glm4`; see [`Model`].
 
 use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
-use crate::inference::chat_template::ChatTemplateFormat;
+use crate::inference::chat_template::{without_thinking, ChatTemplateFormat};
+use crate::inference::deepseek2::{self, DeepSeek2};
 use crate::inference::experts::{plan_hot_experts, Dense, Ffn, Moe, Routing};
 use crate::inference::gemma4::{self, Gemma4};
 use crate::inference::glm4::{self, Glm4};
@@ -40,8 +41,9 @@ use std::time::Instant;
 
 pub const ARCH: &str = "qwen3next";
 
-/// The architectures this module runs (Gemma 4 and GLM-4 through [`Model`]).
-pub const ARCHS: [&str; 7] = [
+/// The architectures this module runs (Gemma 4, GLM-4 and DeepSeek-V2
+/// through [`Model`]).
+pub const ARCHS: [&str; 8] = [
     ARCH,
     "qwen35",
     "qwen35moe",
@@ -49,6 +51,7 @@ pub const ARCHS: [&str; 7] = [
     gemma4::ARCH,
     glm4::ARCH,
     glm4::ARCH_MOE,
+    deepseek2::ARCH,
 ];
 
 /// Whether a GGUF of architecture `arch` is run by this module.
@@ -104,7 +107,10 @@ impl Config {
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
         let arch = g.architecture().to_string();
         ensure!(
-            supports_arch(&arch) && arch != gemma4::ARCH && !glm4::supports_arch(&arch),
+            supports_arch(&arch)
+                && arch != gemma4::ARCH
+                && arch != deepseek2::ARCH
+                && !glm4::supports_arch(&arch),
             "architecture {arch} is not a Qwen3-Next variant"
         );
         let qwen4exp = arch == "qwen4exp";
@@ -759,7 +765,10 @@ impl<'a> Qwen3Next<'a> {
                 ffn: if c.n_expert > 0 {
                     Ffn::Moe(Box::new(Moe {
                         router: mat(&n("ffn_gate_inp.weight"), e, c.n_expert)?,
-                        routing: Routing::Softmax,
+                        routing: Routing::Softmax {
+                            norm: true,
+                            scale: 1.0,
+                        },
                         n_used: c.n_expert_used,
                         gate_exps: mat(&n("ffn_gate_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
                         up_exps: mat(&n("ffn_up_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
@@ -1514,11 +1523,13 @@ fn resume_with(
     Ok((state, logits, 0))
 }
 
-/// A model run by this module: the Qwen3-Next family, Gemma 4 or GLM-4.
+/// A model run by this module: the Qwen3-Next family, Gemma 4,
+/// GLM-4 or DeepSeek-V2.
 pub enum Model<'a> {
     Qwen(Box<Qwen3Next<'a>>),
     Gemma4(Box<Gemma4<'a>>),
     Glm4(Box<Glm4<'a>>),
+    DeepSeek2(Box<DeepSeek2<'a>>),
 }
 
 impl<'a> Model<'a> {
@@ -1526,6 +1537,7 @@ impl<'a> Model<'a> {
         Ok(match files.gguf.architecture() {
             gemma4::ARCH => Self::Gemma4(Box::new(Gemma4::load(files)?)),
             glm4::ARCH | glm4::ARCH_MOE => Self::Glm4(Box::new(Glm4::load(files)?)),
+            deepseek2::ARCH => Self::DeepSeek2(Box::new(DeepSeek2::load(files)?)),
             _ => Self::Qwen(Box::new(Qwen3Next::load(files)?)),
         })
     }
@@ -1535,6 +1547,7 @@ impl<'a> Model<'a> {
             Self::Qwen(m) => m.new_state(),
             Self::Gemma4(m) => m.new_state(),
             Self::Glm4(m) => m.new_state(),
+            Self::DeepSeek2(m) => m.new_state(),
         }
     }
 
@@ -1543,6 +1556,7 @@ impl<'a> Model<'a> {
             Self::Qwen(m) => m.prefill(state, tokens),
             Self::Gemma4(m) => m.prefill(state, tokens),
             Self::Glm4(m) => m.prefill(state, tokens),
+            Self::DeepSeek2(m) => m.prefill(state, tokens),
         }
     }
 
@@ -1556,6 +1570,7 @@ impl<'a> Model<'a> {
             Self::Qwen(m) => m.forward(state, token, want_logits),
             Self::Gemma4(m) => m.forward(state, token, want_logits),
             Self::Glm4(m) => m.forward(state, token, want_logits),
+            Self::DeepSeek2(m) => m.forward(state, token, want_logits),
         }
     }
 
@@ -1569,8 +1584,10 @@ impl<'a> Model<'a> {
     }
 }
 
+const DEEPSEEK_EOS: &str = "<｜end▁of▁sentence｜>";
+
 /// How a model's prompts are written: ChatML for Qwen, turns for Gemma 4,
-/// role tags for GLM-4.
+/// role tags for GLM-4 and DeepSeek.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Template {
     ChatMl,
@@ -1578,21 +1595,51 @@ pub enum Template {
     /// GLM-4: `<|role|>\ntext`, no end tags; a conversation starts with
     /// `[gMASK]<sop>` (see [`Template::prefix`]).
     Glm4,
+    /// GLM-4.7: as GLM-4 without the newlines, and earlier replies have
+    /// their thinking closed at once (`<|assistant|></think>text`).
+    Glm47,
+    /// DeepSeek-V2: `User: text\n\nAssistant:`.
+    DeepSeek2,
+    /// DeepSeek-V2.5 and later: `<｜User｜>text<｜Assistant｜>`.
+    DeepSeek3,
 }
 
 impl Template {
-    pub fn for_arch(arch: &str) -> Self {
+    /// The template for a model of architecture `arch`. Its file's own
+    /// template `jinja` tells apart models that share an architecture.
+    pub fn for_model(arch: &str, jinja: &str) -> Self {
         match arch {
+            glm4::ARCH_MOE | deepseek2::ARCH if jinja.contains("<|user|>{{") => Self::Glm47,
+            deepseek2::ARCH if jinja.contains("<｜User｜>") => Self::DeepSeek3,
+            deepseek2::ARCH => Self::DeepSeek2,
             gemma4::ARCH => Self::Gemma4,
             glm4::ARCH | glm4::ARCH_MOE => Self::Glm4,
             _ => Self::ChatMl,
         }
     }
 
+    pub fn for_gguf(g: &GgufFile) -> Self {
+        let jinja = g.metadata.get("tokenizer.chat_template");
+        Self::for_model(
+            g.architecture(),
+            jinja.and_then(|v| v.as_string()).unwrap_or_default(),
+        )
+    }
+
+    /// The repetition penalty `chat` uses unless told otherwise. It covers
+    /// the whole conversation, and GLM-4.7's thinking, which repeats the
+    /// question's words, turns into nonsense with one.
+    pub fn repetition_penalty(self) -> f32 {
+        match self {
+            Self::Glm47 => 1.0,
+            _ => 1.1,
+        }
+    }
+
     /// Special tokens every conversation starts with, besides `<bos>`.
     fn prefix(self) -> &'static [&'static str] {
         match self {
-            Self::Glm4 => &["[gMASK]", "<sop>"],
+            Self::Glm4 | Self::Glm47 => &["[gMASK]", "<sop>"],
             _ => &[],
         }
     }
@@ -1606,6 +1653,20 @@ impl Template {
                 format!("<|turn>{role}\n{}<turn|>\n", text.trim())
             }
             Self::Glm4 => format!("<|{role}|>\n{text}"),
+            Self::Glm47 if role == "assistant" => {
+                format!("<|assistant|></think>{}", without_thinking(text))
+            }
+            Self::Glm47 => format!("<|{role}|>{text}"),
+            Self::DeepSeek2 => match role {
+                "user" => format!("User: {text}\n\n"),
+                "assistant" => format!("Assistant: {text}{DEEPSEEK_EOS}"),
+                _ => format!("{text}\n\n"),
+            },
+            Self::DeepSeek3 => match role {
+                "user" => format!("<｜User｜>{text}"),
+                "assistant" => format!("<｜Assistant｜>{text}{DEEPSEEK_EOS}"),
+                _ => format!("{text}\n\n"),
+            },
         }
     }
 
@@ -1615,6 +1676,9 @@ impl Template {
             Self::ChatMl => "<|im_start|>assistant\n",
             Self::Gemma4 => "<|turn>model\n",
             Self::Glm4 => "<|assistant|>\n",
+            Self::Glm47 => "<|assistant|><think>",
+            Self::DeepSeek2 => "Assistant:",
+            Self::DeepSeek3 => "<｜Assistant｜>",
         }
     }
 
@@ -1623,7 +1687,8 @@ impl Template {
         match self {
             Self::ChatMl => "<|im_end|>\n",
             Self::Gemma4 => "<turn|>\n",
-            Self::Glm4 => "",
+            Self::Glm4 | Self::Glm47 => "",
+            Self::DeepSeek2 | Self::DeepSeek3 => DEEPSEEK_EOS,
         }
     }
 
@@ -1632,7 +1697,8 @@ impl Template {
         match self {
             Self::ChatMl => &["<|im_end|>", "<|endoftext|>"],
             Self::Gemma4 => &["<turn|>", "<eos>"],
-            Self::Glm4 => &["<|endoftext|>", "<|user|>", "<|observation|>"],
+            Self::Glm4 | Self::Glm47 => &["<|endoftext|>", "<|user|>", "<|observation|>"],
+            Self::DeepSeek2 | Self::DeepSeek3 => &[DEEPSEEK_EOS],
         }
     }
 
@@ -1642,7 +1708,9 @@ impl Template {
         let marker = match self {
             Self::ChatMl => "<|im_start|>",
             Self::Gemma4 => "<|turn>",
-            Self::Glm4 => "<|user|>",
+            Self::Glm4 | Self::Glm47 => "<|user|>",
+            Self::DeepSeek2 => "\n\nAssistant:",
+            Self::DeepSeek3 => "<｜User｜>",
         };
         if prompt.contains(marker) {
             return prompt.to_string();
@@ -1661,6 +1729,9 @@ impl Template {
             Self::ChatMl => ChatTemplateFormat::ChatML,
             Self::Gemma4 => ChatTemplateFormat::Gemma4,
             Self::Glm4 => ChatTemplateFormat::Glm4,
+            Self::Glm47 => ChatTemplateFormat::Glm47,
+            Self::DeepSeek2 => ChatTemplateFormat::DeepSeek2,
+            Self::DeepSeek3 => ChatTemplateFormat::DeepSeek3,
         }
     }
 }
@@ -1690,7 +1761,7 @@ impl<'a> Session<'a> {
     pub fn new(files: &'a SplitModel) -> Result<Self> {
         let model = Model::load(files)?;
         let tokenizer = ByteBpeTokenizer::from_metadata(&files.gguf.metadata)?;
-        let template = Template::for_arch(files.gguf.architecture());
+        let template = Template::for_gguf(&files.gguf);
         let mut stop = vec![tokenizer.eos_id];
         stop.extend(
             template
@@ -1698,16 +1769,16 @@ impl<'a> Session<'a> {
                 .iter()
                 .filter_map(|t| tokenizer.token_id(t)),
         );
-        // llama.cpp always starts a Gemma 4 prompt with <bos>.
+        // llama.cpp always starts Gemma 4 and DeepSeek prompts with <bos>.
         let mut prefix: Vec<u32> = match template {
-            Template::Gemma4 => files
+            Template::Gemma4 | Template::DeepSeek2 | Template::DeepSeek3 => files
                 .gguf
                 .metadata
                 .get("tokenizer.ggml.bos_token_id")
                 .and_then(|v| v.as_u32())
                 .into_iter()
                 .collect(),
-            Template::ChatMl | Template::Glm4 => Vec::new(),
+            Template::ChatMl | Template::Glm4 | Template::Glm47 => Vec::new(),
         };
         for t in template.prefix() {
             prefix.push(
@@ -1775,11 +1846,17 @@ impl<'a> Session<'a> {
         max_tokens: usize,
         sampler: &'s Sampler,
     ) -> Generation<'s, 'a> {
+        // GLM-4.7's prompt opens the thinking; show the tag with the reply,
+        // so that readers can tell the thinking from the answer.
+        let think = self.tokenizer.token_id("<think>");
+        let opened =
+            self.template == Template::Glm47 && think.is_some_and(|t| tokens.ends_with(&[t]));
         Generation {
             session: self,
             state,
             sampler,
             logits,
+            opening: if opened { "<think>" } else { "" },
             history: tokens.to_vec(),
             generated: Vec::new(),
             unfed: None,
@@ -1835,6 +1912,8 @@ pub struct Generation<'s, 'a> {
     sampler: &'s Sampler,
     /// Logits for the next token.
     logits: Vec<f32>,
+    /// Text from the end of the prompt to show in front of the reply.
+    opening: &'static str,
     /// Prompt and generated tokens, for the repetition penalties.
     history: Vec<u32>,
     generated: Vec<u32>,
@@ -1883,7 +1962,8 @@ impl Generation<'_, '_> {
         self.generated.push(next);
         self.history.push(next);
         self.unfed = Some(next);
-        let piece = self.text.push(&self.session.tokenizer.token_bytes(next));
+        let mut piece = self.text.push(&self.session.tokenizer.token_bytes(next));
+        piece.insert_str(0, std::mem::take(&mut self.opening));
         match self.stops.push(&piece) {
             StopPush::Continue(text) => Ok(Some(text)),
             StopPush::Stopped(text) => {
@@ -2162,6 +2242,21 @@ mod tests {
         assert_eq!(run_stops(&[], &["a", "b"]), ("ab".into(), false));
         assert_eq!(run_stops(&[""], &["a"]), ("a".into(), false));
         assert_eq!(run_stops(&["é!"], &["aé", "b"]), ("aéb".into(), false));
+    }
+
+    #[test]
+    fn test_templates_are_told_apart_by_the_files_own() {
+        let of = |arch, jinja| Template::for_model(arch, jinja);
+        let glm47 = of(deepseek2::ARCH, "<|user|>{{ visible_text(m.content) }}");
+        assert_eq!(glm47, Template::Glm47);
+        assert_eq!(of(glm4::ARCH_MOE, "<|user|>\n{{ x }}"), Template::Glm4);
+        assert_eq!(of(deepseek2::ARCH, "{{'<｜User｜>'}}"), Template::DeepSeek3);
+        assert_eq!(of(deepseek2::ARCH, "{{ 'User: ' }}"), Template::DeepSeek2);
+        assert_eq!(glm47.prompt(None, "hi"), "<|user|>hi<|assistant|><think>");
+        assert_eq!(
+            glm47.turn("assistant", "<think>a</think>b"),
+            "<|assistant|></think>b"
+        );
     }
 
     #[test]

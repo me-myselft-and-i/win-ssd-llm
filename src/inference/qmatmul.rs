@@ -12,7 +12,7 @@ use anyhow::{ensure, Result};
 
 /// Up to this many inputs per matrix, rows are dotted straight from the
 /// quantized data instead of being decoded once and reused.
-pub const FUSED_MAX_INPUTS: usize = 2;
+pub const FUSED_MAX_INPUTS: usize = 3;
 
 /// A row-major quantized matrix borrowed from the model file.
 #[derive(Clone, Copy)]
@@ -179,9 +179,7 @@ pub fn matmul_many(jobs: &[(QMat, &[f32], usize)]) -> Result<Vec<Vec<f32>>> {
                 let _ = error.set(e);
                 return;
             }
-            for (t, o) in o.iter_mut().enumerate() {
-                *o = dot(buf, &x[t * w.cols..][..w.cols]);
-            }
+            qdot::dots_f32(buf, x, o);
         }
     });
     drop(rows);

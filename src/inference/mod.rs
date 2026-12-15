@@ -1,11 +1,11 @@
 pub mod attention;
 pub mod awq;
-pub mod chat;
-pub mod experts;
-
 pub mod batch_scheduler;
 pub mod bpe_gpt2;
+pub mod chat;
 pub mod chat_template;
+pub mod deepseek2;
+pub mod experts;
 pub mod feed_forward;
 pub mod flash_attention;
 pub mod gemma4;
@@ -37,6 +37,7 @@ pub mod tool_use;
 pub mod transformer;
 #[allow(clippy::needless_range_loop, clippy::excessive_precision)]
 pub mod vision;
+pub mod weights;
 
 /// Architectures the general transformer (`transformer.rs`) runs. Models
 /// built on Llama's layers, such as Mistral, Mixtral and TinyLlama, declare
@@ -84,6 +85,7 @@ mod tests {
             "gemma4",
             "glm4",
             "glm4moe",
+            "deepseek2",
         ] {
             check_arch(arch, true).unwrap();
         }
