@@ -175,7 +175,12 @@ pub struct Gemma4Weights<'a> {
 pub fn has_quant_kernel(dtype: GgmlType) -> bool {
     matches!(
         dtype,
-        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+        GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
     )
 }
 

@@ -16,11 +16,13 @@
 //! `src/models/qwen3next.cpp` and Hugging Face's `modeling_qwen3_next.py`.
 //!
 //! The state, checkpoints, sessions and command-line drivers here also run
-//! Gemma 4 (`gemma4`), whose layers are in `gemma4`; see [`Model`].
+//! Gemma 4 (`gemma4`) and GLM-4 (`glm4`), whose layers are in `gemma4` and
+//! `glm4`; see [`Model`].
 
 use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
 use crate::inference::chat_template::ChatTemplateFormat;
 use crate::inference::gemma4::{self, Gemma4};
+use crate::inference::glm4::{self, Glm4};
 use crate::inference::hot_experts::{HotExperts, MAX_SWAPS, PROMPT_SWAPS};
 use crate::inference::qmatmul::{matmul_many, matvec_many, project_cpu, QMat};
 use crate::inference::qwen4exp::{
@@ -38,8 +40,15 @@ use std::time::Instant;
 
 pub const ARCH: &str = "qwen3next";
 
-/// The architectures this module runs (Gemma 4 through [`Model`]).
-pub const ARCHS: [&str; 5] = [ARCH, "qwen35", "qwen35moe", "qwen4exp", gemma4::ARCH];
+/// The architectures this module runs (Gemma 4 and GLM-4 through [`Model`]).
+pub const ARCHS: [&str; 6] = [
+    ARCH,
+    "qwen35",
+    "qwen35moe",
+    "qwen4exp",
+    gemma4::ARCH,
+    glm4::ARCH,
+];
 
 /// Whether a GGUF of architecture `arch` is run by this module.
 pub fn supports_arch(arch: &str) -> bool {
@@ -94,7 +103,7 @@ impl Config {
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
         let arch = g.architecture().to_string();
         ensure!(
-            supports_arch(&arch) && arch != gemma4::ARCH,
+            supports_arch(&arch) && arch != gemma4::ARCH && arch != glm4::ARCH,
             "architecture {arch} is not a Qwen3-Next variant"
         );
         let qwen4exp = arch == "qwen4exp";
@@ -480,13 +489,21 @@ impl<'a> Layer<'a> {
 /// The rest never compete with them for space and run on the CPU. Returns
 /// how many layers are on the GPU, or `None` without a GPU.
 fn plan_gpu_layers(layers: &mut [Layer]) -> Option<usize> {
+    let n = gpu_prefix(layers.iter().map(|l| l.gpu_matrices()))?;
+    layers[..n].iter_mut().for_each(|l| l.set_gpu(true));
+    Some(n)
+}
+
+/// Make the matrices of the first layers resident on the GPU, one layer at
+/// a time in order, until one doesn't fit or the `--gpu-layers` limit is
+/// reached. `None` without a GPU, else the number of layers placed.
+pub(super) fn gpu_prefix<'a>(layers: impl Iterator<Item = Vec<QMat<'a>>>) -> Option<usize> {
     let gpu = crate::cuda::CudaGpu::global()?;
     let limit = crate::cuda::gpu_layer_limit().unwrap_or(usize::MAX);
     let mut n = 0;
-    for layer in layers.iter_mut().take(limit) {
+    for ms in layers.take(limit) {
         // Matrices without a GPU kernel run on the CPU either way.
-        let ms: Vec<_> = layer
-            .gpu_matrices()
+        let ms: Vec<_> = ms
             .into_iter()
             .filter(|m| crate::cuda::has_quant_kernel(m.dtype))
             .map(QMat::gpu)
@@ -494,10 +511,24 @@ fn plan_gpu_layers(layers: &mut [Layer]) -> Option<usize> {
         if !ms.is_empty() && !gpu.ensure_resident(&ms) {
             break;
         }
-        layer.set_gpu(true);
         n += 1;
     }
     Some(n)
+}
+
+/// Print how many of `total` layers [`gpu_prefix`] put on the GPU.
+pub(super) fn print_gpu_split(n: usize, total: usize) {
+    let why = if n == total {
+        "all of them"
+    } else if Some(n) == crate::cuda::gpu_layer_limit() {
+        "the --gpu-layers limit"
+    } else {
+        "as many as fit"
+    };
+    println!(
+        "GPU/CPU split: layers 0..{n} on the GPU ({why}), {} on the CPU",
+        total - n
+    );
 }
 
 /// VRAM kept free when sizing the hot-expert sets.
@@ -903,17 +934,7 @@ impl<'a> Qwen3Next<'a> {
         };
 
         if let Some(n) = plan_gpu_layers(&mut layers) {
-            let why = if n == layers.len() {
-                "all of them"
-            } else if Some(n) == crate::cuda::gpu_layer_limit() {
-                "the --gpu-layers limit"
-            } else {
-                "as many as fit"
-            };
-            println!(
-                "GPU/CPU split: layers 0..{n} on the GPU ({why}), {} on the CPU",
-                layers.len() - n
-            );
+            print_gpu_split(n, layers.len());
             // The output head is used for every token: it goes before the
             // experts, which get the rest.
             if let Some(gpu) = gpu_for(&[output]) {
@@ -1871,18 +1892,19 @@ fn resume_with(
     Ok((state, logits, 0))
 }
 
-/// A model run by this module: the Qwen3-Next family or Gemma 4.
+/// A model run by this module: the Qwen3-Next family, Gemma 4 or GLM-4.
 pub enum Model<'a> {
     Qwen(Box<Qwen3Next<'a>>),
     Gemma4(Box<Gemma4<'a>>),
+    Glm4(Box<Glm4<'a>>),
 }
 
 impl<'a> Model<'a> {
     pub fn load(files: &'a SplitModel) -> Result<Self> {
-        Ok(if files.gguf.architecture() == gemma4::ARCH {
-            Self::Gemma4(Box::new(Gemma4::load(files)?))
-        } else {
-            Self::Qwen(Box::new(Qwen3Next::load(files)?))
+        Ok(match files.gguf.architecture() {
+            gemma4::ARCH => Self::Gemma4(Box::new(Gemma4::load(files)?)),
+            glm4::ARCH => Self::Glm4(Box::new(Glm4::load(files)?)),
+            _ => Self::Qwen(Box::new(Qwen3Next::load(files)?)),
         })
     }
 
@@ -1890,6 +1912,7 @@ impl<'a> Model<'a> {
         match self {
             Self::Qwen(m) => m.new_state(),
             Self::Gemma4(m) => m.new_state(),
+            Self::Glm4(m) => m.new_state(),
         }
     }
 
@@ -1897,6 +1920,7 @@ impl<'a> Model<'a> {
         match self {
             Self::Qwen(m) => m.prefill(state, tokens),
             Self::Gemma4(m) => m.prefill(state, tokens),
+            Self::Glm4(m) => m.prefill(state, tokens),
         }
     }
 
@@ -1909,6 +1933,7 @@ impl<'a> Model<'a> {
         match self {
             Self::Qwen(m) => m.forward(state, token, want_logits),
             Self::Gemma4(m) => m.forward(state, token, want_logits),
+            Self::Glm4(m) => m.forward(state, token, want_logits),
         }
     }
 
@@ -1922,19 +1947,31 @@ impl<'a> Model<'a> {
     }
 }
 
-/// How a model's prompts are written: ChatML for Qwen, turns for Gemma 4.
+/// How a model's prompts are written: ChatML for Qwen, turns for Gemma 4,
+/// role tags for GLM-4.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Template {
     ChatMl,
     Gemma4,
+    /// GLM-4: `<|role|>\ntext`, no end tags; a conversation starts with
+    /// `[gMASK]<sop>` (see [`Template::prefix`]).
+    Glm4,
 }
 
 impl Template {
     pub fn for_arch(arch: &str) -> Self {
-        if arch == gemma4::ARCH {
-            Self::Gemma4
-        } else {
-            Self::ChatMl
+        match arch {
+            gemma4::ARCH => Self::Gemma4,
+            glm4::ARCH => Self::Glm4,
+            _ => Self::ChatMl,
+        }
+    }
+
+    /// Special tokens every conversation starts with, besides `<bos>`.
+    fn prefix(self) -> &'static [&'static str] {
+        match self {
+            Self::Glm4 => &["[gMASK]", "<sop>"],
+            _ => &[],
         }
     }
 
@@ -1946,6 +1983,7 @@ impl Template {
                 let role = if role == "assistant" { "model" } else { role };
                 format!("<|turn>{role}\n{}<turn|>\n", text.trim())
             }
+            Self::Glm4 => format!("<|{role}|>\n{text}"),
         }
     }
 
@@ -1954,14 +1992,16 @@ impl Template {
         match self {
             Self::ChatMl => "<|im_start|>assistant\n",
             Self::Gemma4 => "<|turn>model\n",
+            Self::Glm4 => "<|assistant|>\n",
         }
     }
 
-    /// What closes the model's reply.
+    /// What closes the model's reply (GLM-4's next turn tag does).
     pub fn reply_end(self) -> &'static str {
         match self {
             Self::ChatMl => "<|im_end|>\n",
             Self::Gemma4 => "<turn|>\n",
+            Self::Glm4 => "",
         }
     }
 
@@ -1970,6 +2010,7 @@ impl Template {
         match self {
             Self::ChatMl => &["<|im_end|>", "<|endoftext|>"],
             Self::Gemma4 => &["<turn|>", "<eos>"],
+            Self::Glm4 => &["<|endoftext|>", "<|user|>", "<|observation|>"],
         }
     }
 
@@ -1979,6 +2020,7 @@ impl Template {
         let marker = match self {
             Self::ChatMl => "<|im_start|>",
             Self::Gemma4 => "<|turn>",
+            Self::Glm4 => "<|user|>",
         };
         if prompt.contains(marker) {
             return prompt.to_string();
@@ -1996,6 +2038,7 @@ impl Template {
         match self {
             Self::ChatMl => ChatTemplateFormat::ChatML,
             Self::Gemma4 => ChatTemplateFormat::Gemma4,
+            Self::Glm4 => ChatTemplateFormat::Glm4,
         }
     }
 }
@@ -2016,8 +2059,9 @@ pub struct Session<'a> {
     pub tokenizer: ByteBpeTokenizer,
     pub template: Template,
     stop: Vec<u32>,
-    /// A token every prompt must start with (Gemma 4's `<bos>`).
-    bos: Option<u32>,
+    /// Tokens every conversation must start with (Gemma 4's `<bos>`,
+    /// GLM-4's `[gMASK]<sop>`).
+    prefix: Vec<u32>,
 }
 
 impl<'a> Session<'a> {
@@ -2033,20 +2077,29 @@ impl<'a> Session<'a> {
                 .filter_map(|t| tokenizer.token_id(t)),
         );
         // llama.cpp always starts a Gemma 4 prompt with <bos>.
-        let bos = match template {
+        let mut prefix: Vec<u32> = match template {
             Template::Gemma4 => files
                 .gguf
                 .metadata
                 .get("tokenizer.ggml.bos_token_id")
-                .and_then(|v| v.as_u32()),
-            Template::ChatMl => None,
+                .and_then(|v| v.as_u32())
+                .into_iter()
+                .collect(),
+            Template::ChatMl | Template::Glm4 => Vec::new(),
         };
+        for t in template.prefix() {
+            prefix.push(
+                tokenizer
+                    .token_id(t)
+                    .with_context(|| format!("vocabulary has no {t} token"))?,
+            );
+        }
         Ok(Self {
             model,
             tokenizer,
             template,
             stop,
-            bos,
+            prefix,
         })
     }
 
@@ -2054,10 +2107,8 @@ impl<'a> Session<'a> {
     /// beginning-of-text token in front, if it needs one and lacks it.
     pub fn tokenize_prompt(&self, text: &str) -> Vec<u32> {
         let mut tokens = self.tokenizer.encode(text);
-        if let Some(bos) = self.bos {
-            if tokens.first() != Some(&bos) {
-                tokens.insert(0, bos);
-            }
+        if !tokens.starts_with(&self.prefix) {
+            tokens.splice(0..0, self.prefix.iter().copied());
         }
         tokens
     }

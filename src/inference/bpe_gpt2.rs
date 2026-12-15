@@ -1,6 +1,6 @@
 //! GPT-2 style byte-level BPE (`tokenizer.ggml.model = "gpt2"`), as used by
-//! Qwen and many other model families, and Gemma 4's SentencePiece-style
-//! BPE (`gemma4`).
+//! Qwen, GLM-4 and many other model families, and Gemma 4's
+//! SentencePiece-style BPE (`gemma4`).
 //!
 //! Encoding: special tokens (control and user-defined, e.g. `<|im_start|>`)
 //! are matched verbatim first. The text between them is split by the
@@ -33,6 +33,8 @@ pub struct ByteBpeTokenizer {
     specials: Vec<(String, u32)>,
     is_special: Vec<bool>,
     byte_to_id: [u32; 256],
+    /// The GPT-2 byte table: the character each byte is written as.
+    byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     /// Gemma 4: the byte each `<0xXX>` token stands for.
     id_to_byte: HashMap<u32, u8>,
@@ -48,11 +50,19 @@ enum PreTokenizer {
     Qwen35,
     /// Gemma 4: not byte-level; see the module docs.
     Gemma4,
+    /// GLM-4 (llama.cpp `chatglm-bpe`, `glm4`): Qwen2's rule with numbers
+    /// in groups of up to three digits. With `whole_words`, a word that is
+    /// a token is taken whole instead of merged (llama.cpp's
+    /// `ignore_merges`).
+    Glm4 {
+        whole_words: bool,
+    },
 }
 
 impl ByteBpeTokenizer {
-    /// Build from GGUF tokenizer metadata. Byte-level BPE with the `qwen2`
-    /// and `qwen35` pre-tokenizers, and Gemma 4's BPE, are implemented.
+    /// Build from GGUF tokenizer metadata. Byte-level BPE with the `qwen2`,
+    /// `qwen35`, `glm4` and `chatglm-bpe` pre-tokenizers, and Gemma 4's BPE,
+    /// are implemented.
     pub fn from_metadata(meta: &HashMap<String, MetadataValue>) -> Result<Self> {
         let model = meta.get("tokenizer.ggml.model").and_then(|v| v.as_string());
         let pre = match model {
@@ -64,7 +74,11 @@ impl ByteBpeTokenizer {
                 match pre {
                     "qwen2" => PreTokenizer::Qwen2,
                     "qwen35" => PreTokenizer::Qwen35,
-                    _ => bail!("pre-tokenizer '{pre}' is not supported (only qwen2 and qwen35)"),
+                    "chatglm-bpe" => PreTokenizer::Glm4 { whole_words: false },
+                    "glm4" | "glm5" => PreTokenizer::Glm4 { whole_words: true },
+                    _ => bail!(
+                        "pre-tokenizer '{pre}' is not supported (qwen2, qwen35, glm4 and chatglm-bpe are)"
+                    ),
                 }
             }
             Some("gemma4") => PreTokenizer::Gemma4,
@@ -106,6 +120,7 @@ impl ByteBpeTokenizer {
             .collect();
 
         let mut byte_to_id = [0u32; 256];
+        let byte_to_char = byte_to_char_table();
         let mut char_to_byte = HashMap::new();
         let mut id_to_byte = HashMap::new();
         if pre == PreTokenizer::Gemma4 {
@@ -121,7 +136,7 @@ impl ByteBpeTokenizer {
                 id_to_byte.insert(id, b as u8);
             }
         } else {
-            let byte_chars = byte_to_char_table();
+            let byte_chars = byte_to_char;
             for (b, c) in byte_chars.iter().enumerate() {
                 byte_to_id[b] = *token_to_id
                     .get(c.to_string().as_str())
@@ -176,6 +191,7 @@ impl ByteBpeTokenizer {
             specials,
             is_special,
             byte_to_id,
+            byte_to_char,
             char_to_byte,
             id_to_byte,
             eos_id,
@@ -219,6 +235,14 @@ impl ByteBpeTokenizer {
                     .into_iter()
                     .for_each(|p| self.bpe(p.as_bytes(), &mut ids)),
                 PreTokenizer::Gemma4 => self.encode_gemma4(plain, &mut ids),
+                PreTokenizer::Glm4 { whole_words } => {
+                    for p in split_glm4(plain) {
+                        match self.whole_word(p).filter(|_| whole_words) {
+                            Some(id) => ids.push(id),
+                            None => self.bpe(p.as_bytes(), &mut ids),
+                        }
+                    }
+                }
             }
             match special {
                 Some((len, id, at)) => {
@@ -229,6 +253,15 @@ impl ByteBpeTokenizer {
             }
         }
         ids
+    }
+
+    /// The token that is all of `word`, if there is one.
+    fn whole_word(&self, word: &str) -> Option<u32> {
+        let mapped: String = word
+            .bytes()
+            .map(|b| self.byte_to_char[b as usize])
+            .collect();
+        self.token_to_id.get(&mapped).copied()
     }
 
     fn bpe(&self, bytes: &[u8], out: &mut Vec<u32>) {
@@ -389,17 +422,27 @@ fn byte_to_char_table() -> [char; 256] {
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 /// (the regex needs look-ahead, which the `regex` crate lacks).
 pub fn split_qwen2(text: &str) -> Vec<&str> {
-    split_words(text, false)
+    split_words(text, false, 1)
 }
 
 /// Qwen3.5 pre-tokenizer (llama.cpp `qwen35`):
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
 /// which differs from Qwen2's only in treating combining marks as letters.
 pub fn split_qwen35(text: &str) -> Vec<&str> {
-    split_words(text, true)
+    split_words(text, true, 1)
 }
 
-fn split_words(text: &str, marks_are_letters: bool) -> Vec<&str> {
+/// GLM-4 pre-tokenizer (llama.cpp `chatglm-bpe` and `glm4`, the same rule as
+/// `llama3`):
+/// `(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
+/// which differs from Qwen2's only in taking up to three digits at a time.
+pub fn split_glm4(text: &str) -> Vec<&str> {
+    split_words(text, false, 3)
+}
+
+/// The Qwen2 family's matcher; `digits` is the longest run of numbers that
+/// stays one word.
+fn split_words(text: &str, marks_are_letters: bool, digits: usize) -> Vec<&str> {
     let cps: Vec<(usize, char)> = text.char_indices().collect();
     let n = cps.len();
     let get = |i: usize| cps.get(i).map(|&(_, c)| c);
@@ -447,9 +490,12 @@ fn split_words(text: &str, marks_are_letters: bool) -> Vec<&str> {
             continue;
         }
 
-        // \p{N}
+        // \p{N}, or \p{N}{1,digits}
         if number(Some(c)) {
             pos += 1;
+            while pos - start < digits && number(get(pos)) {
+                pos += 1;
+            }
             ends.push(pos);
             continue;
         }
@@ -648,10 +694,16 @@ mod tests {
 
     /// A small vocabulary: every byte, a few merges, and two special tokens.
     fn tiny() -> ByteBpeTokenizer {
+        tiny_with(PreTokenizer::Qwen2)
+    }
+
+    /// [`tiny`] with another pre-tokenizer; it also has a token `Ġwor` that
+    /// no merge makes.
+    fn tiny_with(pre: PreTokenizer) -> ByteBpeTokenizer {
         let table = byte_to_char_table();
         let mut tokens: Vec<String> = table.iter().map(|c| c.to_string()).collect();
         let mut types = vec![1i64; 256];
-        for t in ["he", "ll", "hell", "hello", "Ġw", "Ġwo"] {
+        for t in ["he", "ll", "hell", "hello", "Ġw", "Ġwo", "Ġwor"] {
             tokens.push(t.to_string());
             types.push(1);
         }
@@ -663,7 +715,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        ByteBpeTokenizer::new(tokens, &types, &merges, 263, PreTokenizer::Qwen2).unwrap()
+        ByteBpeTokenizer::new(tokens, &types, &merges, 264, pre).unwrap()
     }
 
     /// A small Gemma 4-style vocabulary: `<0xXX>` byte tokens, a few
@@ -681,6 +733,28 @@ mod tests {
         }
         let merges: Vec<String> = ["h i", "▁ hi"].iter().map(|s| s.to_string()).collect();
         ByteBpeTokenizer::new(tokens, &types, &merges, 0, PreTokenizer::Gemma4).unwrap()
+    }
+
+    #[test]
+    fn test_split_glm4_groups_up_to_three_digits() {
+        assert_eq!(
+            split_glm4("abc 12345 x'S 7"),
+            ["abc", " ", "123", "45", " x", "'S", " ", "7"]
+        );
+        assert_eq!(split_qwen2("12345"), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn test_glm4_takes_words_that_are_tokens_whole() {
+        let whole = tiny_with(PreTokenizer::Glm4 { whole_words: true });
+        let merged = tiny_with(PreTokenizer::Glm4 { whole_words: false });
+        let id = |t: &str| whole.token_to_id[t];
+        assert_eq!(whole.encode("hello wor"), [id("hello"), id("Ġwor")]);
+        assert_eq!(
+            merged.encode("hello wor"),
+            [id("hello"), id("Ġwo"), id("r")]
+        );
+        assert_eq!(whole.decode(&whole.encode("hello wor")), "hello wor");
     }
 
     #[test]

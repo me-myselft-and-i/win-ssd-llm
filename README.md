@@ -197,6 +197,20 @@ ssd-llm run nemotron-3.5-bolt:e4b --prompt "Explain mutexes in two sentences." -
 - Checked against Ollama at temperature 0 on an E4B model (Nemotron 3.5 Bolt E4B, Q4_K_M): prompts tokenize identically, and the outputs match token for token except where the two best tokens are nearly tied in both engines.
 - When the whole model fits in VRAM, each generated token goes through every layer on the GPU in one upload, one replayed CUDA graph and one download. Speed on an RTX 5070 Laptop, E4B Q4_K_M, in the reduced power state the GPU settles into under sustained load: 40–48 tok/s generation (49 tok/s after a 1173-token prompt), against 70–96 tok/s for Ollama measured the same way; prefill 30–50 tok/s, depending on the GPU's clocks. On the CPU alone, generation runs at about 7 tok/s.
 
+### GLM-4 (`glm4`)
+
+`run`, `chat` and `serve` run GLM-4 models such as GLM-4-9B-0414 and GLM-4-32B-0414, including by Ollama name. The prompt is wrapped in GLM-4's template (`[gMASK]<sop><|user|>\n…<|assistant|>\n`) unless it already contains `<|user|>`, and `[gMASK]<sop>` is added when it's missing.
+
+```bash
+ollama pull hf.co/bartowski/THUDM_GLM-4-9B-0414-GGUF:Q4_K_M
+ssd-llm run hf.co/bartowski/THUDM_GLM-4-9B-0414-GGUF:Q4_K_M --prompt "Explain mutexes in two sentences." --temperature 0
+```
+
+- Supported: the post-attention and post-feed-forward norms, query/key/value biases (separate or fused `attn_qkv`), the stacked gate/up `ffn_up`, and RoPE on the first `rope.dimension_count` dimensions of each head. The tokenizer handles the `glm4` and `chatglm-bpe` pre-tokenizers. Follows llama.cpp's `src/models/glm4.cpp`.
+- Not supported: GLM-4V (image input, M-RoPE), the older `chatglm` architecture (Ollama's own `glm4` model), the mixture-of-experts GLM-4.5 family (`glm4moe`), tools.
+- Checked against Ollama at temperature 0 on GLM-4-9B-0414 Q4_K_M: the same 26 prompt tokens, and the same 200-token reply except for one padding space in a table.
+- Speed on an RTX 5070 Laptop, GLM-4-9B-0414 Q4_K_M with every layer on the GPU: 16 tok/s generation and about 40 tok/s prefill, against 23 tok/s generation for Ollama. Generation still makes a few GPU round trips per layer; it doesn't use Gemma 4's whole-token CUDA graph yet.
+
 ## Quick Start
 
 ```bash
