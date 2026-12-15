@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod awq;
 pub mod chat;
+pub mod experts;
 
 pub mod batch_scheduler;
 pub mod bpe_gpt2;
@@ -82,6 +83,7 @@ mod tests {
             "qwen4exp",
             "gemma4",
             "glm4",
+            "glm4moe",
         ] {
             check_arch(arch, true).unwrap();
         }

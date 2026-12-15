@@ -1,0 +1,525 @@
+//! Mixture-of-experts feed-forwards with an always-on shared expert, as in
+//! Qwen3-Next (`qwen3next`) and GLM-4.5 (`glm4moe`), and the dense SwiGLU
+//! feed-forward those models use on their other layers.
+//!
+//! The routed experts are read still quantized from the memory-mapped GGUF
+//! files, and only the experts the router picks are decoded. The shared
+//! expert runs on the GPU when its layer is planned there; routed experts
+//! run on the CPU, or on the GPU while they are in the layer's hot set (see
+//! [`HotExperts`]).
+
+use crate::inference::hot_experts::{HotExperts, MAX_SWAPS, PROMPT_SWAPS};
+use crate::inference::qmatmul::{matmul_many, matvec_many, QMat};
+use crate::inference::qwen3next::{gpu_for, sigmoid, silu, softmax, take2};
+use crate::metal::compute::dot_f32_lanes as dot;
+use anyhow::Result;
+
+/// How the router's logits become the chosen experts and their weights.
+pub(super) enum Routing {
+    /// Qwen3-Next: softmax over all experts, the top `k`, their
+    /// probabilities renormalized to sum to 1.
+    Softmax,
+    /// GLM-4.5 (llama.cpp's sigmoid gating with `exp_probs_b`): a sigmoid
+    /// per expert; the top `k` by probability plus `bias`, weighted by
+    /// their unbiased probabilities, renormalized when `norm`, then scaled.
+    Sigmoid {
+        bias: Vec<f32>,
+        norm: bool,
+        scale: f32,
+    },
+}
+
+impl Routing {
+    /// The `k` chosen experts and their weights for one token's logits.
+    pub(super) fn route(&self, logits: &mut [f32], k: usize) -> Vec<(usize, f32)> {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        match self {
+            Self::Softmax => {
+                softmax(logits);
+                order.select_nth_unstable_by(k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
+                let total: f32 = order[..k].iter().map(|&i| logits[i]).sum();
+                order[..k].iter().map(|&i| (i, logits[i] / total)).collect()
+            }
+            Self::Sigmoid { bias, norm, scale } => {
+                logits.iter_mut().for_each(|l| *l = sigmoid(*l));
+                let sel = |i: usize| logits[i] + bias.get(i).copied().unwrap_or(0.0);
+                order.select_nth_unstable_by(k - 1, |&a, &b| sel(b).total_cmp(&sel(a)));
+                // llama.cpp clamps the sum to the smallest normal fp16.
+                let total = if *norm {
+                    order[..k]
+                        .iter()
+                        .map(|&i| logits[i])
+                        .sum::<f32>()
+                        .max(6.103_515_6e-5)
+                } else {
+                    1.0
+                };
+                order[..k]
+                    .iter()
+                    .map(|&i| (i, logits[i] / total * scale))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// A mixture of experts with an always-on shared expert.
+pub(super) struct Moe<'a> {
+    pub router: QMat<'a>,
+    pub routing: Routing,
+    /// Experts used per token.
+    pub n_used: usize,
+    pub gate_exps: QMat<'a>,
+    pub up_exps: QMat<'a>,
+    pub down_exps: QMat<'a>,
+    pub gate_sh: QMat<'a>,
+    pub up_sh: QMat<'a>,
+    pub down_sh: QMat<'a>,
+    /// Input weights of the shared expert's scalar sigmoid gate (Qwen3-Next);
+    /// `None` for an ungated shared expert.
+    pub sh_gate: Option<Vec<f32>>,
+    /// Whether the shared expert runs on the GPU (the layer is planned there).
+    pub gpu: bool,
+    /// Which routed experts are kept in VRAM, when there is room for some
+    /// (see [`plan_hot_experts`]).
+    pub hot: Option<std::sync::Mutex<HotExperts>>,
+}
+
+impl<'a> Moe<'a> {
+    fn n_expert(&self) -> usize {
+        self.router.rows
+    }
+
+    /// Expert `x`'s gate, up and down matrices: rows of the packed tensors.
+    pub fn expert(&self, x: usize) -> [QMat<'a>; 3] {
+        let (ff, e) = (self.down_exps.cols, self.gate_exps.cols);
+        [
+            self.gate_exps.rows(x * ff, ff),
+            self.up_exps.rows(x * ff, ff),
+            self.down_exps.rows(x * e, e),
+        ]
+    }
+
+    pub fn shared(&self) -> [QMat<'a>; 3] {
+        [self.gate_sh, self.up_sh, self.down_sh]
+    }
+
+    /// The shared expert's gate for input `h`.
+    fn shared_weight(&self, h: &[f32]) -> f32 {
+        self.sh_gate.as_ref().map_or(1.0, |g| sigmoid(dot(g, h)))
+    }
+
+    /// The output for one token's input `h` (n_embd).
+    pub fn forward(&self, h: &[f32]) -> Result<Vec<f32>> {
+        let e = self.gate_exps.cols;
+        // The shared expert runs on the GPU with the layer, when planned
+        // there; routed experts run there when they are in the hot set.
+        let gpu = gpu_for(&self.shared()).filter(|_| self.gpu);
+        let (mut probs, sh_gu) = if gpu.is_some() {
+            (matvec_many(&[(self.router, h)])?.remove(0), None)
+        } else {
+            let [p, g, u] = take3(matvec_many(&[
+                (self.router, h),
+                (self.gate_sh, h),
+                (self.up_sh, h),
+            ])?);
+            (p, Some((g, u)))
+        };
+        let routes = self.routing.route(&mut probs, self.n_used);
+        let chosen: Vec<usize> = routes.iter().map(|&(x, _)| x).collect();
+        let hot_now: Vec<bool> = match (&gpu, &self.hot) {
+            (Some(_), Some(hot)) => {
+                let hot = hot.lock().expect("hot experts");
+                chosen.iter().map(|&x| hot.is_resident(x)).collect()
+            }
+            _ => vec![false; chosen.len()],
+        };
+        let on_gpu: Vec<usize> = (0..chosen.len()).filter(|&i| hot_now[i]).collect();
+        let on_cpu: Vec<usize> = (0..chosen.len()).filter(|&i| !hot_now[i]).collect();
+
+        // GPU and CPU experts at the same time. Outputs, indexed like
+        // `chosen`, then the shared expert's.
+        let mut outs: Vec<Option<Vec<f32>>> = vec![None; chosen.len() + 1];
+        let cpu_xs: Vec<usize> = on_cpu.iter().map(|&i| chosen[i]).collect();
+        let shared_cpu = sh_gu.as_ref().map(|(g, u)| (g.as_slice(), u.as_slice()));
+        let gpu_job = gpu.map(|gpu| {
+            let mut mats: Vec<[crate::cuda::QMatrix; 3]> = on_gpu
+                .iter()
+                .map(|&i| self.expert(chosen[i]).map(QMat::gpu))
+                .collect();
+            mats.push(self.shared().map(QMat::gpu));
+            (gpu, mats)
+        });
+        let (gpu_out, cpu_out) = crate::parallel::run_beside(
+            || {
+                let (gpu, mats) = gpu_job.as_ref()?;
+                let out = gpu.experts_q(mats, h);
+                // Uploads for the hot set overlap with the CPU's experts.
+                self.update_hot(gpu, std::slice::from_ref(&chosen), MAX_SWAPS);
+                out
+            },
+            || self.experts_cpu(&cpu_xs, h, shared_cpu),
+        );
+        let mut cpu_out = cpu_out?.into_iter();
+        for &i in &on_cpu {
+            outs[i] = cpu_out.next();
+        }
+        if sh_gu.is_some() {
+            outs[chosen.len()] = cpu_out.next();
+        }
+        match gpu_out {
+            Some(g) => {
+                let mut g = g.into_iter();
+                for &i in &on_gpu {
+                    outs[i] = g.next();
+                }
+                outs[chosen.len()] = g.next();
+            }
+            None if gpu.is_some() => {
+                // Something the GPU needed was not resident after all (or
+                // the backend failed): do its share on the CPU.
+                let xs: Vec<usize> = on_gpu.iter().map(|&i| chosen[i]).collect();
+                let [g, u] = take2(matvec_many(&[(self.gate_sh, h), (self.up_sh, h)])?);
+                let mut late = self.experts_cpu(&xs, h, Some((&g, &u)))?.into_iter();
+                for &i in &on_gpu {
+                    outs[i] = late.next();
+                }
+                outs[chosen.len()] = late.next();
+                if let Some(hot) = &self.hot {
+                    let mut hot = hot.lock().expect("hot experts");
+                    for &x in &xs {
+                        if !gpu.is_some_and(|g| g.is_resident(&self.expert(x).map(QMat::gpu))) {
+                            hot.evicted(x);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+
+        let mut y = vec![0.0; e];
+        for (&(_, w), o) in routes.iter().zip(&outs) {
+            for (y, &o) in y.iter_mut().zip(o.as_ref().expect("every expert computed")) {
+                *y += w * o;
+            }
+        }
+        let g = self.shared_weight(h);
+        let shared = outs[chosen.len()].as_ref().expect("shared expert output");
+        for (y, &o) in y.iter_mut().zip(shared) {
+            *y += g * o;
+        }
+        Ok(y)
+    }
+
+    /// The outputs of routed experts `xs` for input `h` (one vector), on the
+    /// CPU, followed by the shared expert's when `shared` holds its gate and
+    /// up projections.
+    fn experts_cpu(
+        &self,
+        xs: &[usize],
+        h: &[f32],
+        shared: Option<(&[f32], &[f32])>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut acts: Vec<Vec<f32>> = Vec::with_capacity(xs.len() + 1);
+        if !xs.is_empty() {
+            let mut jobs = Vec::with_capacity(2 * xs.len());
+            for &x in xs {
+                let [g, u, _] = self.expert(x);
+                jobs.push((g, h));
+                jobs.push((u, h));
+            }
+            let gu = matvec_many(&jobs)?;
+            acts.extend(gu.as_chunks::<2>().0.iter().map(|[g, u]| swiglu(g, u)));
+        }
+        let mut jobs: Vec<(QMat, &[f32])> = xs
+            .iter()
+            .zip(&acts)
+            .map(|(&x, a)| (self.expert(x)[2], a.as_slice()))
+            .collect();
+        let sh_act = shared.map(|(g, u)| swiglu(g, u));
+        if let Some(a) = &sh_act {
+            jobs.push((self.down_sh, a));
+        }
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        matvec_many(&jobs)
+    }
+
+    /// Record the experts each token in `chosen` was routed to, and bring up
+    /// to `max_swaps` of them into VRAM if they have become hot.
+    fn update_hot(&self, gpu: &crate::cuda::CudaGpu, chosen: &[Vec<usize>], max_swaps: usize) {
+        let Some(hot) = &self.hot else {
+            return;
+        };
+        let mut hot = hot.lock().expect("hot experts");
+        let mut candidates = Vec::new();
+        for c in chosen {
+            hot.record(c);
+            candidates.extend_from_slice(c);
+        }
+        for swap in hot.plan(&candidates, max_swaps) {
+            if let Some(out) = swap.evict {
+                gpu.evict(&self.expert(out).map(QMat::gpu));
+                hot.evicted(out);
+            }
+            if gpu.ensure_resident(&self.expert(swap.admit).map(QMat::gpu)) {
+                hot.admitted(swap.admit);
+            }
+        }
+    }
+
+    /// The output for `n` tokens' inputs `h` (n × n_embd). Each expert runs
+    /// once for all the tokens routed to it.
+    pub fn forward_batch(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
+        let (ff, e, n_expert) = (self.down_exps.cols, self.gate_exps.cols, self.n_expert());
+        let [mut logits, sh_g, sh_u] = take3(matmul_many(&[
+            (self.router, h, n),
+            (self.gate_sh, h, n),
+            (self.up_sh, h, n),
+        ])?);
+
+        // Group the tokens by the experts they are routed to.
+        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_expert];
+        let mut chosen: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for (t, logits) in logits.chunks_exact_mut(n_expert).enumerate() {
+            let routes = self.routing.route(logits, self.n_used);
+            chosen.push(routes.iter().map(|&(x, _)| x).collect());
+            for (x, w) in routes {
+                by_expert[x].push((t, w));
+            }
+        }
+        // The prompt's experts warm the hot set for the reply.
+        if let Some(gpu) = gpu_for(&self.shared()).filter(|_| self.gpu) {
+            self.update_hot(gpu, &chosen, PROMPT_SWAPS);
+        }
+        let used: Vec<usize> = (0..n_expert)
+            .filter(|&x| !by_expert[x].is_empty())
+            .collect();
+        let inputs: Vec<Vec<f32>> = used
+            .iter()
+            .map(|&x| {
+                by_expert[x]
+                    .iter()
+                    .flat_map(|&(t, _)| h[t * e..][..e].iter().copied())
+                    .collect()
+            })
+            .collect();
+
+        let mut jobs = Vec::with_capacity(2 * used.len());
+        for (&x, input) in used.iter().zip(&inputs) {
+            let m = by_expert[x].len();
+            jobs.push((self.gate_exps.rows(x * ff, ff), input.as_slice(), m));
+            jobs.push((self.up_exps.rows(x * ff, ff), input.as_slice(), m));
+        }
+        let gu = matmul_many(&jobs)?;
+        let acts: Vec<Vec<f32>> = gu
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[g, u]| swiglu(g, u))
+            .collect();
+        let sh_act = swiglu(&sh_g, &sh_u);
+
+        let mut jobs: Vec<(QMat, &[f32], usize)> = used
+            .iter()
+            .zip(&acts)
+            .map(|(&x, a)| {
+                (
+                    self.down_exps.rows(x * e, e),
+                    a.as_slice(),
+                    by_expert[x].len(),
+                )
+            })
+            .collect();
+        jobs.push((self.down_sh, &sh_act, n));
+        let outs = matmul_many(&jobs)?;
+
+        let mut y = vec![0.0; n * e];
+        for (&x, o) in used.iter().zip(&outs) {
+            for (&(t, w), o) in by_expert[x].iter().zip(o.chunks_exact(e)) {
+                for (y, &o) in y[t * e..][..e].iter_mut().zip(o) {
+                    *y += w * o;
+                }
+            }
+        }
+        let shared = outs.last().expect("shared expert output");
+        for t in 0..n {
+            let g = self.shared_weight(&h[t * e..][..e]);
+            for (y, &o) in y[t * e..][..e].iter_mut().zip(&shared[t * e..][..e]) {
+                *y += g * o;
+            }
+        }
+        Ok(y)
+    }
+}
+
+/// A dense SwiGLU feed-forward: down(silu(gate·h) ⊙ up·h).
+pub(super) struct Dense<'a> {
+    pub gate: QMat<'a>,
+    pub up: QMat<'a>,
+    pub down: QMat<'a>,
+    /// Whether it runs on the GPU (its layer is planned there).
+    pub gpu: bool,
+}
+
+impl Dense<'_> {
+    /// The output for `n` inputs `h` (n × n_embd).
+    pub fn forward(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
+        if let Some(gpu) = gpu_for(&[self.gate, self.up, self.down]).filter(|_| self.gpu) {
+            let [gate, up, down] = [self.gate, self.up, self.down].map(QMat::gpu);
+            if let Some(y) = gpu.ffn_q(&gate, &up, &down, h, n) {
+                return Ok(y);
+            }
+        }
+        let act = if n == 1 {
+            let [g, u] = take2(matvec_many(&[(self.gate, h), (self.up, h)])?);
+            swiglu(&g, &u)
+        } else {
+            let [g, u] = take2(matmul_many(&[(self.gate, h, n), (self.up, h, n)])?);
+            swiglu(&g, &u)
+        };
+        let mut out = if n == 1 {
+            matvec_many(&[(self.down, &act)])?
+        } else {
+            matmul_many(&[(self.down, &act, n)])?
+        };
+        Ok(out.remove(0))
+    }
+}
+
+/// A feed-forward: a mixture of experts or one dense SwiGLU.
+pub(super) enum Ffn<'a> {
+    Moe(Box<Moe<'a>>),
+    Dense(Dense<'a>),
+}
+
+impl<'a> Ffn<'a> {
+    /// The matrices that run on the GPU when the layer is planned there: a
+    /// dense feed-forward, or the shared expert of a mixture of experts. The
+    /// routed experts get whatever VRAM is left (see [`plan_hot_experts`]);
+    /// the router stays on the CPU.
+    pub fn gpu_matrices(&self) -> Vec<QMat<'a>> {
+        match self {
+            Self::Dense(d) => vec![d.gate, d.up, d.down],
+            Self::Moe(m) => m.shared().to_vec(),
+        }
+    }
+
+    pub fn set_gpu(&mut self, gpu: bool) {
+        match self {
+            Self::Dense(d) => d.gpu = gpu,
+            Self::Moe(m) => m.gpu = gpu,
+        }
+    }
+
+    /// The output for `n` tokens' inputs `h` (n × n_embd).
+    pub fn forward(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
+        match self {
+            Self::Moe(m) if n == 1 => m.forward(h),
+            Self::Moe(m) => m.forward_batch(h, n),
+            Self::Dense(d) => d.forward(h, n),
+        }
+    }
+}
+
+/// VRAM kept free when sizing the hot-expert sets.
+const HOT_EXPERT_SLACK: usize = 128 << 20;
+
+/// Give each mixture-of-experts layer on the GPU a [`HotExperts`] set, all
+/// the same size, when `SSD_LLM_HOT_EXPERTS` asks for it: `auto` fills the
+/// VRAM the planned layers left free, `N` keeps up to N experts per layer.
+/// Off by default: on an RTX 5070 Laptop under Windows, a GPU round trip
+/// plus the uploads cost as much as the CPU computing the same experts from
+/// RAM (Qwen3-Coder-Next decoded at the same speed with or without). It
+/// may pay off where GPU calls are cheaper or the CPU is slower. Returns the
+/// size and the VRAM it may take, or `None` if no layer gets one.
+pub(super) fn plan_hot_experts<'a, 'b>(
+    ffns: impl Iterator<Item = &'b mut Ffn<'a>>,
+) -> Option<(usize, usize)>
+where
+    'a: 'b,
+{
+    let gpu = crate::cuda::CudaGpu::global()?;
+    let mut moes: Vec<&mut Moe> = ffns
+        .filter_map(|f| match f {
+            Ffn::Moe(m) if m.gpu => Some(&mut **m),
+            _ => None,
+        })
+        .collect();
+    let first = moes.first()?;
+    let n_expert = first.n_expert();
+    let probe = first.expert(0);
+    if !probe.iter().all(|m| crate::cuda::has_quant_kernel(m.dtype)) {
+        return None;
+    }
+    let expert_bytes: usize = probe.iter().map(|m| m.gpu().data.len()).sum();
+    let fits = gpu.cache_room().saturating_sub(HOT_EXPERT_SLACK) / (moes.len() * expert_bytes);
+    let setting = std::env::var("SSD_LLM_HOT_EXPERTS").ok()?;
+    let capacity = match setting.trim() {
+        "auto" => fits,
+        n => n.parse().ok()?,
+    }
+    .min(n_expert);
+    if capacity == 0 {
+        return None;
+    }
+    for m in &mut moes {
+        m.hot = Some(std::sync::Mutex::new(HotExperts::new(n_expert, capacity)));
+    }
+    Some((capacity, capacity * expert_bytes * moes.len()))
+}
+
+fn take3(v: Vec<Vec<f32>>) -> [Vec<f32>; 3] {
+    v.try_into().expect("three outputs")
+}
+
+pub(super) fn swiglu(g: &[f32], u: &[f32]) -> Vec<f32> {
+    g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_softmax_routing_renormalizes_the_top_k() {
+        let mut l = [0.0f32, 2.0, 1.0, -1.0];
+        let r = Routing::Softmax.route(&mut l, 2);
+        let mut ids: Vec<usize> = r.iter().map(|&(x, _)| x).collect();
+        ids.sort();
+        assert_eq!(ids, [1, 2]);
+        let total: f32 = r.iter().map(|&(_, w)| w).sum();
+        assert!((total - 1.0).abs() < 1e-6);
+        let w1 = r.iter().find(|&&(x, _)| x == 1).unwrap().1;
+        assert!((w1 - 1.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-6);
+    }
+
+    /// The bias changes which experts are chosen but not their weights.
+    #[test]
+    fn test_sigmoid_routing_selects_with_bias_and_weighs_without() {
+        let routing = Routing::Sigmoid {
+            bias: vec![0.0, 0.0, 5.0, 0.0],
+            norm: true,
+            scale: 2.5,
+        };
+        let logits = [1.0f32, 3.0, -2.0, 0.5];
+        let r = routing.route(&mut logits.clone(), 2);
+        let mut ids: Vec<usize> = r.iter().map(|&(x, _)| x).collect();
+        ids.sort();
+        assert_eq!(ids, [1, 2], "expert 2 wins through its bias");
+        let (p1, p2) = (sigmoid(3.0), sigmoid(-2.0));
+        for &(x, w) in &r {
+            let p = if x == 1 { p1 } else { p2 };
+            assert!((w - p / (p1 + p2) * 2.5).abs() < 1e-6, "{x}: {w}");
+        }
+
+        let plain = Routing::Sigmoid {
+            bias: Vec::new(),
+            norm: false,
+            scale: 1.0,
+        };
+        let r = plain.route(&mut logits.clone(), 1);
+        assert_eq!(r, [(1, sigmoid(3.0))]);
+    }
+}

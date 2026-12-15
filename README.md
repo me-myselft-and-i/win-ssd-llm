@@ -207,9 +207,22 @@ ssd-llm run hf.co/bartowski/THUDM_GLM-4-9B-0414-GGUF:Q4_K_M --prompt "Explain mu
 ```
 
 - Supported: the post-attention and post-feed-forward norms, query/key/value biases (separate or fused `attn_qkv`), the stacked gate/up `ffn_up`, and RoPE on the first `rope.dimension_count` dimensions of each head. The tokenizer handles the `glm4` and `chatglm-bpe` pre-tokenizers. Follows llama.cpp's `src/models/glm4.cpp`.
-- Not supported: GLM-4V (image input, M-RoPE), the older `chatglm` architecture (Ollama's own `glm4` model), the mixture-of-experts GLM-4.5 family (`glm4moe`), tools.
+- Not supported: GLM-4V (image input, M-RoPE), the older `chatglm` architecture (Ollama's own `glm4` model), tools. The mixture-of-experts GLM-4.5 family is covered below.
 - Checked against Ollama at temperature 0 on GLM-4-9B-0414 Q4_K_M: the same 26 prompt tokens, and the same 200-token reply except for one padding space in a table.
 - Speed on an RTX 5070 Laptop, GLM-4-9B-0414 Q4_K_M with every layer on the GPU: 16 tok/s generation and about 40 tok/s prefill, against 23 tok/s generation for Ollama. Generation still makes a few GPU round trips per layer; it doesn't use Gemma 4's whole-token CUDA graph yet.
+
+### GLM-4.5 (`glm4moe`)
+
+`run`, `chat` and `serve` run GLM-4.5's mixture-of-experts models, such as GLM-4.5-Air, with the same prompt template. For a model split over several files, give the first one:
+
+```bash
+ssd-llm run GLM-4.5-Air-Q4_K_M-00001-of-00002.gguf --prompt "Write a palindrome check in Rust." --temperature 0
+```
+
+- Supported: dense leading layers, sigmoid routing with the `exp_probs_b` selection bias, the shared expert, and optional query/key norms. Multi-token-prediction layers are skipped. Follows llama.cpp's `src/models/glm4-moe.cpp`.
+- Not supported: GLM-4.5V (image input), tools. The model's `<think>` section is printed as part of the reply.
+- Tested with GLM-4.5-Air Q4_K_M (73 GB): coherent, repeatable replies and a two-turn chat. The output has not been compared with another engine.
+- Speed on an RTX 5070 Laptop with 96 GB of RAM: 5–6 tok/s generation and about 3.5 tok/s prefill on a short prompt once the file is cached in RAM; 1.7 tok/s on the first run, while it is read from the SSD. Some later runs were as slow as that first one. The experts run on the CPU, and attention, the shared experts and the output head on the GPU.
 
 ## Quick Start
 

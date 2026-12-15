@@ -1,6 +1,6 @@
 //! Dot products computed straight from quantized rows, without decoding the
-//! row into an f32 buffer first. For the K-quant formats large models are
-//! stored in, decoding dominates the cost of a matrix-vector product.
+//! row into an f32 buffer first. For the formats large models are stored in,
+//! decoding dominates the cost of a matrix-vector product.
 //!
 //! The kernels are written with AVX2 intrinsics and chosen at runtime (the
 //! default x86-64 target only allows SSE2). Elsewhere `dot` declines and
@@ -27,17 +27,29 @@ impl<'a> Prepared<'a> {
 
 /// Whether `dot` has a kernel for `dtype` on this CPU.
 pub fn supports(dtype: GgmlType) -> bool {
-    matches!(dtype, GgmlType::Q4K | GgmlType::Q6K) && has_avx2()
+    block(dtype).is_some() && has_avx2()
+}
+
+/// Values and bytes per block of the types `dot` has kernels for.
+fn block(dtype: GgmlType) -> Option<(usize, usize)> {
+    match dtype {
+        GgmlType::Q4K => Some((256, 144)),
+        GgmlType::Q6K => Some((256, 210)),
+        GgmlType::Q8_0 => Some((32, 34)),
+        GgmlType::Q5_0 => Some((32, 22)),
+        _ => None,
+    }
 }
 
 /// `row · x` for one row of `dtype` covering `x.len()` values (a whole
-/// number of 256-value blocks), or `None` if there is no kernel for the type
-/// on this CPU.
+/// number of the type's blocks), or `None` if there is no kernel for the
+/// type on this CPU.
 pub fn dot(dtype: GgmlType, row: &[u8], p: &Prepared) -> Option<f32> {
-    if !supports(dtype) || !p.x.len().is_multiple_of(256) {
+    let (values, _) = block(dtype)?;
+    if !has_avx2() || !p.x.len().is_multiple_of(values) {
         return None;
     }
-    let blocks = p.x.len() / 256;
+    let blocks = p.x.len() / values;
     #[cfg(target_arch = "x86_64")]
     {
         match dtype {
@@ -51,6 +63,16 @@ pub fn dot(dtype: GgmlType, row: &[u8], p: &Prepared) -> Option<f32> {
                 assert!(row.len() >= blocks * 210);
                 // SAFETY: as above, for `blocks` Q6_K blocks.
                 return Some(unsafe { avx2::q6k(&row[..blocks * 210], p.x) });
+            }
+            GgmlType::Q8_0 => {
+                assert!(row.len() >= blocks * 34);
+                // SAFETY: as above, for `blocks` Q8_0 blocks.
+                return Some(unsafe { avx2::q8_0(&row[..blocks * 34], p.x) });
+            }
+            GgmlType::Q5_0 => {
+                assert!(row.len() >= blocks * 22);
+                // SAFETY: as above, for `blocks` Q5_0 blocks.
+                return Some(unsafe { avx2::q5_0(&row[..blocks * 22], p.x) });
             }
             _ => {}
         }
@@ -196,6 +218,74 @@ mod avx2 {
         }
         hsum(acc)
     }
+
+    /// Q8_0 block (34 B): d, 32 signed bytes. Value = d·q.
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be available; `row` is whole Q8_0 blocks and `x`
+    /// covers 32 values per block.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn q8_0(row: &[u8], x: &[f32]) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for (bi, b) in row.as_chunks::<34>().0.iter().enumerate() {
+            let xb = &x[bi * 32..][..32];
+            let mut a = _mm256_setzero_ps();
+            for c in 0..4 {
+                // SAFETY: b has 34 bytes and xb 32 values; offsets stay inside.
+                unsafe {
+                    let q = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                        b.as_ptr().add(2 + c * 8) as *const __m128i
+                    ));
+                    let xv = _mm256_loadu_ps(xb.as_ptr().add(c * 8));
+                    a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), xv, a);
+                }
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16_at(b, 0)), a, acc);
+        }
+        hsum(acc)
+    }
+
+    /// Q5_0 block (22 B): d, qh (bit i is the 5th bit of value i), 16 bytes
+    /// whose low nibbles are values 0..16 and high nibbles 16..32.
+    /// Value = d·(q − 16).
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be available; `row` is whole Q5_0 blocks and `x`
+    /// covers 32 values per block.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn q5_0(row: &[u8], x: &[f32]) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        let (m4, one, off) = (
+            _mm256_set1_epi32(0x0F),
+            _mm256_set1_epi32(1),
+            _mm256_set1_epi32(16),
+        );
+        let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        for (bi, b) in row.as_chunks::<22>().0.iter().enumerate() {
+            let qh = _mm256_set1_epi32(i32::from_le_bytes([b[2], b[3], b[4], b[5]]));
+            let xb = &x[bi * 32..][..32];
+            let mut a = _mm256_setzero_ps();
+            for c in 0..2 {
+                // SAFETY: b has 22 bytes (6 + c·8 + 8 <= 22) and xb 32 values.
+                unsafe {
+                    let v = bytes8(b.as_ptr().add(6 + c * 8));
+                    for (nib, hbit) in [
+                        (_mm256_and_si256(v, m4), c * 8),
+                        (_mm256_srli_epi32(v, 4), 16 + c * 8),
+                    ] {
+                        let shift = _mm256_add_epi32(lanes, _mm256_set1_epi32(hbit as i32));
+                        let h = _mm256_and_si256(_mm256_srlv_epi32(qh, shift), one);
+                        let q =
+                            _mm256_sub_epi32(_mm256_or_si256(nib, _mm256_slli_epi32(h, 4)), off);
+                        let xv = _mm256_loadu_ps(xb.as_ptr().add(hbit));
+                        a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), xv, a);
+                    }
+                }
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16_at(b, 0)), a, acc);
+        }
+        hsum(acc)
+    }
 }
 
 #[cfg(test)]
@@ -214,7 +304,10 @@ mod tests {
             return;
         }
         let mut checked = 0;
-        for f in FIXTURES.iter().filter(|f| matches!(f.dtype, "Q4K" | "Q6K")) {
+        for f in FIXTURES
+            .iter()
+            .filter(|f| matches!(f.dtype, "Q4K" | "Q6K" | "Q8_0" | "Q5_0"))
+        {
             let (dtype, w, x, cols) = matrix(f, 3);
             let rb = row_bytes(dtype, cols);
             let p = Prepared::new(&x);
@@ -235,13 +328,13 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 6, "expected Q4_K and Q6_K fixtures");
+        assert!(checked >= 12, "expected Q4_K, Q6_K, Q8_0 and Q5_0 fixtures");
     }
 
     #[test]
     fn test_unsupported_types_decline() {
         let x = [0.0f32; 256];
-        assert!(dot(GgmlType::Q8_0, &[0; 272], &Prepared::new(&x)).is_none());
+        assert!(dot(GgmlType::Q4_0, &[0; 144], &Prepared::new(&x)).is_none());
         assert!(!supports(GgmlType::F32));
     }
 }
