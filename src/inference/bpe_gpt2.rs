@@ -24,6 +24,9 @@ const TOKEN_TYPE_BYTE: i64 = 6;
 /// SentencePiece's stand-in for a space.
 const SPACE: char = '\u{2581}';
 
+/// Stands in for the token of a byte that never occurs in UTF-8 text.
+const NO_TOKEN: u32 = u32::MAX;
+
 pub struct ByteBpeTokenizer {
     id_to_token: Vec<String>,
     token_to_id: HashMap<String, u32>,
@@ -57,12 +60,14 @@ enum PreTokenizer {
     Glm4 {
         whole_words: bool,
     },
+    /// DeepSeek-V2 (llama.cpp `deepseek-llm`).
+    DeepSeekLlm,
 }
 
 impl ByteBpeTokenizer {
     /// Build from GGUF tokenizer metadata. Byte-level BPE with the `qwen2`,
-    /// `qwen35`, `glm4` and `chatglm-bpe` pre-tokenizers, and Gemma 4's BPE,
-    /// are implemented.
+    /// `qwen35`, `glm4`, `chatglm-bpe` and `deepseek-llm` pre-tokenizers, and
+    /// Gemma 4's BPE, are implemented.
     pub fn from_metadata(meta: &HashMap<String, MetadataValue>) -> Result<Self> {
         let model = meta.get("tokenizer.ggml.model").and_then(|v| v.as_string());
         let pre = match model {
@@ -76,8 +81,9 @@ impl ByteBpeTokenizer {
                     "qwen35" => PreTokenizer::Qwen35,
                     "chatglm-bpe" => PreTokenizer::Glm4 { whole_words: false },
                     "glm4" | "glm5" => PreTokenizer::Glm4 { whole_words: true },
+                    "deepseek-llm" => PreTokenizer::DeepSeekLlm,
                     _ => bail!(
-                        "pre-tokenizer '{pre}' is not supported (qwen2, qwen35, glm4 and chatglm-bpe are)"
+                        "pre-tokenizer '{pre}' is not supported (qwen2, qwen35, glm4, chatglm-bpe and deepseek-llm are)"
                     ),
                 }
             }
@@ -138,9 +144,13 @@ impl ByteBpeTokenizer {
         } else {
             let byte_chars = byte_to_char;
             for (b, c) in byte_chars.iter().enumerate() {
-                byte_to_id[b] = *token_to_id
-                    .get(c.to_string().as_str())
-                    .with_context(|| format!("vocabulary has no token for byte {b:#04x}"))?;
+                byte_to_id[b] = match token_to_id.get(c.to_string().as_str()) {
+                    Some(&id) => id,
+                    // Text never contains these bytes, and DeepSeek's
+                    // vocabulary leaves some of them out.
+                    None if matches!(b, 0xC0 | 0xC1 | 0xF5..) => NO_TOKEN,
+                    None => bail!("vocabulary has no token for byte {b:#04x}"),
+                };
             }
             char_to_byte = byte_chars
                 .iter()
@@ -235,6 +245,9 @@ impl ByteBpeTokenizer {
                     .into_iter()
                     .for_each(|p| self.bpe(p.as_bytes(), &mut ids)),
                 PreTokenizer::Gemma4 => self.encode_gemma4(plain, &mut ids),
+                PreTokenizer::DeepSeekLlm => split_deepseek_llm(plain)
+                    .into_iter()
+                    .for_each(|p| self.bpe(p.as_bytes(), &mut ids)),
                 PreTokenizer::Glm4 { whole_words } => {
                     for p in split_glm4(plain) {
                         match self.whole_word(p).filter(|_| whole_words) {
@@ -438,6 +451,107 @@ pub fn split_qwen35(text: &str) -> Vec<&str> {
 /// which differs from Qwen2's only in taking up to three digits at a time.
 pub fn split_glm4(text: &str) -> Vec<&str> {
     split_words(text, false, 3)
+}
+
+/// `[A-Za-zµÀ-Ö…]` of the `deepseek-llm` rule: letters of scripts with case.
+#[rustfmt::skip]
+const CASED_LETTERS: &[(char, char)] = &[('A', 'Z'), ('a', 'z'), ('\u{B5}', '\u{B5}'), ('\u{C0}', '\u{D6}'), ('\u{D8}', '\u{F6}'), ('\u{F8}', '\u{1BA}'), ('\u{1BC}', '\u{1BF}'), ('\u{1C4}', '\u{293}'), ('\u{295}', '\u{2AF}'), ('\u{370}', '\u{373}'), ('\u{376}', '\u{376}'), ('\u{377}', '\u{377}'), ('\u{37B}', '\u{37D}'), ('\u{37F}', '\u{37F}'), ('\u{386}', '\u{386}'), ('\u{388}', '\u{38A}'), ('\u{38C}', '\u{38C}'), ('\u{38E}', '\u{3A1}'), ('\u{3A3}', '\u{3F5}'), ('\u{3F7}', '\u{481}'), ('\u{48A}', '\u{52F}'), ('\u{531}', '\u{556}'), ('\u{10A0}', '\u{10C5}'), ('\u{13A0}', '\u{13F5}'), ('\u{13F8}', '\u{13FD}'), ('\u{1C90}', '\u{1CBA}'), ('\u{1CBD}', '\u{1CBF}'), ('\u{1D00}', '\u{1D2B}'), ('\u{1D6B}', '\u{1D77}'), ('\u{1D79}', '\u{1D9A}'), ('\u{1E00}', '\u{1F15}'), ('\u{1F18}', '\u{1F1D}'), ('\u{1F20}', '\u{1F45}'), ('\u{1F48}', '\u{1F4D}'), ('\u{1F50}', '\u{1F57}'), ('\u{1F59}', '\u{1F59}'), ('\u{1F5B}', '\u{1F5B}'), ('\u{1F5D}', '\u{1F5D}'), ('\u{1F5F}', '\u{1F7D}'), ('\u{1F80}', '\u{1FB4}'), ('\u{1FB6}', '\u{1FBC}'), ('\u{1FBE}', '\u{1FBE}'), ('\u{1FC2}', '\u{1FC4}'), ('\u{1FC6}', '\u{1FCC}'), ('\u{1FD0}', '\u{1FD3}'), ('\u{1FD6}', '\u{1FDB}'), ('\u{1FE0}', '\u{1FEC}'), ('\u{1FF2}', '\u{1FF4}'), ('\u{1FF6}', '\u{1FFC}'), ('\u{2102}', '\u{2102}'), ('\u{2107}', '\u{2107}'), ('\u{210A}', '\u{2113}'), ('\u{2115}', '\u{2115}'), ('\u{2119}', '\u{211D}'), ('\u{2124}', '\u{2124}'), ('\u{2126}', '\u{2126}'), ('\u{2128}', '\u{2128}'), ('\u{212A}', '\u{212D}'), ('\u{212F}', '\u{2134}'), ('\u{2139}', '\u{2139}'), ('\u{213C}', '\u{213F}'), ('\u{2145}', '\u{2149}'), ('\u{214E}', '\u{214E}'), ('\u{2183}', '\u{2183}'), ('\u{2184}', '\u{2184}'), ('\u{2C00}', '\u{2C7B}'), ('\u{2C7E}', '\u{2CE4}'), ('\u{2CEB}', '\u{2CEE}'), ('\u{2CF2}', '\u{2CF2}'), ('\u{2CF3}', '\u{2CF3}'), ('\u{A640}', '\u{A66D}'), ('\u{A680}', '\u{A69B}'), ('\u{A722}', '\u{A76F}'), ('\u{A771}', '\u{A787}'), ('\u{A78B}', '\u{A78E}'), ('\u{AB70}', '\u{ABBF}'), ('\u{FB00}', '\u{FB06}'), ('\u{FB13}', '\u{FB17}'), ('\u{FF21}', '\u{FF3A}'), ('\u{FF41}', '\u{FF5A}'), ('\u{10400}', '\u{1044F}'), ('\u{104B0}', '\u{104D3}'), ('\u{104D8}', '\u{104FB}'), ('\u{10C80}', '\u{10CB2}'), ('\u{10CC0}', '\u{10CF2}'), ('\u{118A0}', '\u{118DF}'), ('\u{1E900}', '\u{1E943}')];
+/// `[!-/:-~！-／：-～‘-‟　-。]`
+const DEEPSEEK_PUNCT: &[(char, char)] = &[
+    ('!', '/'),
+    (':', '~'),
+    ('\u{FF01}', '\u{FF0F}'),
+    ('\u{FF1A}', '\u{FF5E}'),
+    ('\u{2018}', '\u{201F}'),
+    ('\u{3000}', '\u{3002}'),
+];
+/// `[一-龥ࠀ-一가-퟿]`
+const DEEPSEEK_CJK: &[(char, char)] = &[
+    ('\u{4E00}', '\u{9FA5}'),
+    ('\u{800}', '\u{4E00}'),
+    ('\u{AC00}', '\u{D7FF}'),
+];
+
+/// DeepSeek-V2 pre-tokenizer (llama.cpp `deepseek-llm`): six expressions,
+/// `[\r\n]`, `\s?[cased letters]+`, `\s?[punctuation]+`, `\s+$`, `[CJK]+`
+/// and `\p{N}+`, each splitting the pieces the ones before it left. Text
+/// between matches becomes a piece of its own.
+pub fn split_deepseek_llm(text: &str) -> Vec<&str> {
+    let bytes: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .collect();
+    // llama.cpp's matcher sees whitespace outside ASCII as a vertical tab.
+    let cs: Vec<char> = text
+        .chars()
+        .map(|c| match c.is_whitespace() && !c.is_ascii() {
+            true => '\u{B}',
+            false => c,
+        })
+        .collect();
+    let within = |c: char, set: &[(char, char)]| set.iter().any(|&(a, b)| (a..=b).contains(&c));
+    let space = |c: char| matches!(c, ' ' | '\t'..='\r');
+    // Length of the run of characters of `p` starting the slice.
+    let run = |s: &[char], p: &dyn Fn(char) -> bool| s.iter().take_while(|&&c| p(c)).count();
+    // Length of a match of `\s?[set]+` at the start of the slice, or 0.
+    let spaced = |s: &[char], set: &[(char, char)]| -> usize {
+        let p = |c: char| within(c, set);
+        if space(s[0]) {
+            let n = run(&s[1..], &p);
+            if n > 0 {
+                return n + 1;
+            }
+        }
+        run(s, &p)
+    };
+    type Rule<'r> = &'r dyn Fn(&[char]) -> usize;
+    let rules: [Rule; 6] = [
+        &|s| usize::from(matches!(s[0], '\r' | '\n')),
+        &|s| spaced(s, CASED_LETTERS),
+        &|s| spaced(s, DEEPSEEK_PUNCT),
+        &|s| match run(s, &space) {
+            n if n == s.len() => n,
+            _ => 0,
+        },
+        &|s| run(s, &|c| within(c, DEEPSEEK_CJK)),
+        &|s| run(s, &char::is_numeric),
+    ];
+
+    let mut ends = vec![cs.len()];
+    for rule in rules {
+        let mut next = Vec::with_capacity(ends.len());
+        let mut start = 0;
+        for &end in &ends {
+            let (mut at, mut unmatched) = (start, start);
+            while at < end {
+                match rule(&cs[at..end]) {
+                    0 => at += 1,
+                    n => {
+                        if at > unmatched {
+                            next.push(at);
+                        }
+                        at += n;
+                        next.push(at);
+                        unmatched = at;
+                    }
+                }
+            }
+            if end > unmatched {
+                next.push(end);
+            }
+            start = end;
+        }
+        ends = next;
+    }
+    let mut start = 0;
+    ends.iter()
+        .map(|&end| {
+            let piece = &text[bytes[start]..bytes[end]];
+            start = end;
+            piece
+        })
+        .collect()
 }
 
 /// The Qwen2 family's matcher; `digits` is the longest run of numbers that
@@ -742,6 +856,23 @@ mod tests {
             ["abc", " ", "123", "45", " x", "'S", " ", "7"]
         );
         assert_eq!(split_qwen2("12345"), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn test_split_deepseek_llm() {
+        assert_eq!(
+            split_deepseek_llm("Hello, x_1 = 1234;\n\n    if y:"),
+            [
+                "Hello", ",", " x", "_", "1", " =", " ", "1234", ";", "\n", "\n", "   ", " if",
+                " y", ":"
+            ]
+        );
+        // Unmatched text keeps together; trailing spaces are one piece.
+        assert_eq!(split_deepseek_llm("你好 éà  "), ["你好", " éà", "  "]);
+        // The punctuation range `:-~` covers ASCII letters, so a letter
+        // piece mixing in others is split again.
+        assert_eq!(split_deepseek_llm(" caf\u{e9}s"), [" caf", "\u{e9}", "s"]);
+        assert!(split_deepseek_llm("").is_empty());
     }
 
     #[test]

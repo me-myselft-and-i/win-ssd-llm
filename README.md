@@ -224,6 +224,20 @@ ssd-llm run GLM-4.5-Air-Q4_K_M-00001-of-00002.gguf --prompt "Write a palindrome 
 - Tested with GLM-4.5-Air Q4_K_M (73 GB): coherent, repeatable replies and a two-turn chat. The output has not been compared with another engine.
 - Speed on an RTX 5070 Laptop with 96 GB of RAM: 5–6 tok/s generation and about 3.5 tok/s prefill on a short prompt once the file is cached in RAM; 1.7 tok/s on the first run, while it is read from the SSD. Some later runs were as slow as that first one. The experts run on the CPU, and attention, the shared experts and the output head on the GPU.
 
+### DeepSeek-V2 and GLM-4.7-Flash (`deepseek2`)
+
+`run`, `chat` and `serve` run models with DeepSeek-V2's latent attention and mixture of experts: DeepSeek-V2-Lite and DeepSeek-Coder-V2-Lite, and GLM-4.7-Flash, which uses the same architecture. The prompt template is chosen from the one in the file.
+
+```bash
+ssd-llm run GLM-4.7-Flash-Q4_K_M.gguf --prompt "Write a palindrome check in Rust." --temperature 0 --max-tokens 1000
+```
+
+- Supported: direct or low-rank queries, key/value projections split per head or fused (`attn_kv_b`), YaRN context scaling, softmax and sigmoid routing. The cache keeps the latents, not every head's keys and values: for GLM-4.7-Flash, 576 values per token and layer instead of 10240. Follows llama.cpp's `src/models/deepseek2.cpp`.
+- Not supported: DeepSeek-V3 and R1 (their pre-tokenizer is missing), grouped expert routing, tools.
+- GLM-4.7-Flash thinks before it answers: replies start with a `<think>` block, which can use up a small `--max-tokens`. `chat` applies no repetition penalty to it by default, because a penalty turns its thinking into nonsense; avoid setting one in `serve` requests too.
+- Checked against Ollama on Q4_K_M files of DeepSeek-Coder-V2-Lite and GLM-4.7-Flash by scoring Ollama's temperature-0 replies to six prompts (up to 2349 tokens) token by token: the same prompt token counts, and the same most likely token for 98–99% of them. The rest are near ties, except one token where Ollama's own CPU and GPU results disagree.
+- Speed on an RTX 5070 Laptop with an i9-14900HX, after a prompt of about 600–700 tokens. With the CPU held at its 2.2 GHz base clock: DeepSeek-Coder-V2-Lite 5.5 tok/s generation and 17 tok/s prefill, GLM-4.7-Flash 3.3 and 10 tok/s. With the CPU boosting, DeepSeek-Coder-V2-Lite reached 11–12 and 45 tok/s (20 tok/s generation after a short prompt, against about 40 for Ollama). The experts run on the CPU, so its clock decides the speed.
+
 ## Quick Start
 
 ```bash

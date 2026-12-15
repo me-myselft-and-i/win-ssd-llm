@@ -20,14 +20,15 @@
 //! The model shares the Qwen3-Next path's state, sessions and server
 //! support; see [`crate::inference::qwen3next::Model`].
 
-use crate::inference::experts::{plan_hot_experts, Dense, Ffn, Moe, Routing};
+use crate::inference::experts::{plan_hot_experts, Dense, Ffn, Moe, MoeSizes, Routing};
 use crate::inference::qmatmul::QMat;
 use crate::inference::qwen3next::{
     gpu_for, gpu_prefix, print_gpu_split, project, rms_norm, softmax, LayerState, State,
     PREFILL_CHUNK,
 };
+use crate::inference::weights::Weights;
 use crate::metal::compute::dot_f32_lanes as dot;
-use crate::model::dequant::{dequantize, dequantize_into};
+use crate::model::dequant::dequantize_into;
 use crate::model::gguf::{GgufFile, MetadataValue};
 use crate::model::split_gguf::{SplitModel, TensorRef};
 use crate::parallel::par_rows_by;
@@ -45,11 +46,7 @@ pub fn supports_arch(arch: &str) -> bool {
 /// GLM-4.5's mixture of experts.
 #[derive(Debug, Clone)]
 pub struct MoeConfig {
-    pub n_expert: usize,
-    pub n_used: usize,
-    /// Width of each routed expert; the shared expert is `n_shared` times it.
-    pub n_ff_exp: usize,
-    pub n_shared: usize,
+    pub sizes: MoeSizes,
     /// Layers `0..n_dense_lead` have a dense feed-forward instead.
     pub n_dense_lead: usize,
     /// Whether the chosen experts' weights are renormalized to sum to 1.
@@ -127,10 +124,12 @@ impl Config {
                 "grouped expert routing is not supported"
             );
             Some(MoeConfig {
-                n_expert: u("expert_count")?,
-                n_used: u("expert_used_count")?,
-                n_ff_exp: u("expert_feed_forward_length")?,
-                n_shared: u("expert_shared_count")?,
+                sizes: MoeSizes {
+                    n_expert: u("expert_count")?,
+                    n_used: u("expert_used_count")?,
+                    n_ff_exp: u("expert_feed_forward_length")?,
+                    n_shared: u("expert_shared_count")?,
+                },
                 n_dense_lead: u("leading_dense_block_count").unwrap_or(0),
                 norm: get("expert_weights_norm")
                     .and_then(|v| match v {
@@ -169,10 +168,7 @@ impl Config {
                 && c.rope_dims <= c.head_dim
                 && c.rope_dims.is_multiple_of(2)
                 && c.n_ff > 0
-                && c.moe.as_ref().is_none_or(|m| m.n_used > 0
-                    && m.n_used <= m.n_expert
-                    && m.n_ff_exp > 0
-                    && m.n_shared > 0),
+                && c.moe.as_ref().is_none_or(|m| m.sizes.is_valid()),
             "inconsistent {arch} hyperparameters: {cfg:?}"
         );
         Ok(cfg)
@@ -229,7 +225,6 @@ pub struct Glm4<'a> {
     layers: Vec<Layer<'a>>,
     /// RoPE frequency of each rotated pair.
     freqs: Vec<f64>,
-    vocab: usize,
 }
 
 impl<'a> Glm4<'a> {
@@ -239,45 +234,19 @@ impl<'a> Glm4<'a> {
 
     fn build(cfg: Config, get: impl Fn(&str) -> Option<TensorRef<'a>>) -> Result<Self> {
         let c = &cfg;
-        let t = |name: &str| -> Result<TensorRef<'a>> {
-            get(name).with_context(|| format!("model has no tensor {name}"))
-        };
-        let mat = |name: &str, cols: usize, rows: usize| -> Result<QMat<'a>> {
-            let t = t(name)?;
-            let n: u64 = t.dims.iter().product();
-            ensure!(
-                t.dims.first() == Some(&(cols as u64)) && n == (rows * cols) as u64,
-                "{name} has shape {:?}, expected {cols} × {rows}",
-                t.dims
-            );
-            let m = QMat {
-                data: t.data,
-                dtype: t.dtype,
-                rows,
-                cols,
-            };
-            ensure!(
-                cols.is_multiple_of(t.dtype.block_size()) && t.data.len() >= rows * m.row_bytes(),
-                "{name}: {:?} rows of {cols} do not fit its data",
-                t.dtype
-            );
-            Ok(m)
-        };
-        let vec = |name: &str, len: usize| -> Result<Vec<f32>> {
-            let t = t(name)?;
-            let n: u64 = t.dims.iter().product();
-            ensure!(
-                n == len as u64,
-                "{name} has shape {:?}, expected {len}",
-                t.dims
-            );
-            dequantize(t.data, t.dtype, len)
-        };
-        let has = |name: &str| get(name).is_some();
+        let w = Weights { get };
+        let mat = |name: &str, cols: usize, rows: usize| w.mat(name, cols, rows);
+        let vec = |name: &str, len: usize| w.vec(name, len);
+        let has = |name: &str| w.has(name);
 
         let e = c.n_embd;
         let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
-        let vocab = t("token_embd.weight")?.dims.get(1).copied().unwrap_or(0) as usize;
+        let vocab = w
+            .tensor("token_embd.weight")?
+            .dims
+            .get(1)
+            .copied()
+            .unwrap_or(0) as usize;
         let embd = mat("token_embd.weight", e, vocab)?;
         let output = if has("output.weight") {
             mat("output.weight", e, vocab)?
@@ -328,25 +297,12 @@ impl<'a> Glm4<'a> {
             };
             let ffn = match moe {
                 Some(m) => {
-                    let (x, ff, sh) = (m.n_expert, m.n_ff_exp, m.n_ff_exp * m.n_shared);
-                    Ffn::Moe(Box::new(Moe {
-                        router: mat(&n("ffn_gate_inp.weight"), e, x)?,
-                        routing: Routing::Sigmoid {
-                            bias: vec(&n("exp_probs_b.bias"), x)?,
-                            norm: m.norm,
-                            scale: m.scale,
-                        },
-                        n_used: m.n_used,
-                        gate_exps: mat(&n("ffn_gate_exps.weight"), e, x * ff)?,
-                        up_exps: mat(&n("ffn_up_exps.weight"), e, x * ff)?,
-                        down_exps: mat(&n("ffn_down_exps.weight"), ff, x * e)?,
-                        gate_sh: mat(&n("ffn_gate_shexp.weight"), e, sh)?,
-                        up_sh: mat(&n("ffn_up_shexp.weight"), e, sh)?,
-                        down_sh: mat(&n("ffn_down_shexp.weight"), sh, e)?,
-                        sh_gate: None,
-                        gpu: false,
-                        hot: None,
-                    }))
+                    let routing = Routing::Sigmoid {
+                        bias: vec(&n("exp_probs_b.bias"), m.sizes.n_expert)?,
+                        norm: m.norm,
+                        scale: m.scale,
+                    };
+                    Ffn::Moe(Box::new(Moe::load(&w, il, e, &m.sizes, routing)?))
                 }
                 None => {
                     let ff = c.n_ff;
@@ -426,7 +382,6 @@ impl<'a> Glm4<'a> {
             output_norm: vec("output_norm.weight", e)?,
             layers,
             freqs: rope_freqs(c.rope_dims, c.rope_theta),
-            vocab,
             cfg,
         })
     }
@@ -466,22 +421,6 @@ impl<'a> Glm4<'a> {
         self.forward_batch(state, &[token], want_logits)
     }
 
-    /// Each token's embedding (n × n_embd).
-    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let e = self.cfg.n_embd;
-        let mut x = vec![0.0f32; tokens.len() * e];
-        let rb = self.embd.row_bytes();
-        for (&tok, x) in tokens.iter().zip(x.chunks_exact_mut(e)) {
-            ensure!(
-                (tok as usize) < self.vocab,
-                "token {tok} outside the vocabulary"
-            );
-            let at = tok as usize * rb;
-            dequantize_into(&self.embd.data[at..at + rb], self.embd.dtype, x)?;
-        }
-        Ok(x)
-    }
-
     /// Run `n` tokens through the model at positions `state.pos..`,
     /// returning the last one's logits when `want_logits`.
     fn forward_batch(
@@ -493,7 +432,7 @@ impl<'a> Glm4<'a> {
         let c = &self.cfg;
         let (n, e) = (tokens.len(), c.n_embd);
         let pos = state.pos;
-        let mut x = self.embed(tokens)?;
+        let mut x = embed(&self.embd, tokens)?;
 
         for (il, l) in self.layers.iter().enumerate() {
             let h = normed(&x, &l.attn_norm, e, c.eps);
@@ -624,6 +563,19 @@ impl<'a> Glm4<'a> {
     }
 }
 
+/// Each token's embedding (n × n_embd), decoded from the rows of `embd`.
+pub(super) fn embed(embd: &QMat, tokens: &[u32]) -> Result<Vec<f32>> {
+    let mut x = vec![0.0f32; tokens.len() * embd.cols];
+    for (&tok, x) in tokens.iter().zip(x.chunks_exact_mut(embd.cols)) {
+        ensure!(
+            (tok as usize) < embd.rows,
+            "token {tok} outside the vocabulary"
+        );
+        dequantize_into(embd.rows(tok as usize, 1).data, embd.dtype, x)?;
+    }
+    Ok(x)
+}
+
 /// The two halves of a matrix's rows, as two matrices.
 fn split_rows(m: QMat) -> (QMat, QMat) {
     let half = m.rows / 2;
@@ -637,7 +589,7 @@ fn split_rows(m: QMat) -> (QMat, QMat) {
 }
 
 /// RMS-normed copies of the rows of `x` (rows of `e`).
-fn normed(x: &[f32], w: &[f32], e: usize, eps: f32) -> Vec<f32> {
+pub(super) fn normed(x: &[f32], w: &[f32], e: usize, eps: f32) -> Vec<f32> {
     let mut h = x.to_vec();
     h.chunks_exact_mut(e).for_each(|h| rms_norm(h, w, eps));
     h
@@ -645,7 +597,7 @@ fn normed(x: &[f32], w: &[f32], e: usize, eps: f32) -> Vec<f32> {
 
 /// Norm each row of `y` (when there is a norm) and add it to the residual
 /// `x`.
-fn add_normed(x: &mut [f32], y: &mut [f32], w: Option<&[f32]>, e: usize, eps: f32) {
+pub(super) fn add_normed(x: &mut [f32], y: &mut [f32], w: Option<&[f32]>, e: usize, eps: f32) {
     for (x, y) in x.chunks_exact_mut(e).zip(y.chunks_exact_mut(e)) {
         if let Some(w) = w {
             rms_norm(y, w, eps);
@@ -655,7 +607,7 @@ fn add_normed(x: &mut [f32], y: &mut [f32], w: Option<&[f32]>, e: usize, eps: f3
 }
 
 /// The frequency of each of the `dims / 2` rotated pairs.
-fn rope_freqs(dims: usize, theta: f32) -> Vec<f64> {
+pub(super) fn rope_freqs(dims: usize, theta: f32) -> Vec<f64> {
     (0..dims / 2)
         .map(|i| (theta as f64).powf(-2.0 * i as f64 / dims as f64))
         .collect()
@@ -663,7 +615,7 @@ fn rope_freqs(dims: usize, theta: f32) -> Vec<f64> {
 
 /// RoPE on adjacent pairs (2i, 2i + 1) of the first `2 × freqs.len()`
 /// dimensions (ggml's normal mode); the rest are left alone.
-fn rope(x: &mut [f32], freqs: &[f64], pos: usize) {
+pub(super) fn rope(x: &mut [f32], freqs: &[f64], pos: usize) {
     let (pairs, _) = x.as_chunks_mut::<2>();
     for ([a, b], &f) in pairs.iter_mut().zip(freqs) {
         let (sin, cos) = (pos as f64 * f).sin_cos();
@@ -725,10 +677,12 @@ mod tests {
         Config {
             arch: ARCH_MOE.into(),
             moe: Some(MoeConfig {
-                n_expert: 4,
-                n_used: 2,
-                n_ff_exp: 8,
-                n_shared: 1,
+                sizes: MoeSizes {
+                    n_expert: 4,
+                    n_used: 2,
+                    n_ff_exp: 8,
+                    n_shared: 1,
+                },
                 n_dense_lead,
                 norm: true,
                 scale: 2.5,
@@ -751,7 +705,11 @@ mod tests {
         let m = c.moe.as_ref().unwrap();
         let (e, v) = (c.n_embd as u64, vocab as u64);
         let (q, kv, ff) = (c.q_dim() as u64, c.kv_dim() as u64, c.n_ff as u64);
-        let (x, fx, hd) = (m.n_expert as u64, m.n_ff_exp as u64, c.head_dim as u64);
+        let (x, fx, hd) = (
+            m.sizes.n_expert as u64,
+            m.sizes.n_ff_exp as u64,
+            c.head_dim as u64,
+        );
         add("token_embd.weight".into(), vec![e, v], 0.0);
         add("output_norm.weight".into(), vec![e], 1.0);
         add("output.weight".into(), vec![e, v], 0.0);
@@ -1041,7 +999,7 @@ mod tests {
         let swiglu = |g: &[f32], u: &[f32]| -> Vec<f32> {
             g.iter().zip(u).map(|(&g, &u)| g * sig(g) * u).collect()
         };
-        let (e, ff) = (c.n_embd, m.n_ff_exp);
+        let (e, ff) = (c.n_embd, m.sizes.n_ff_exp);
         let tok = 7usize;
         let x = w("token_embd.weight")[tok * e..][..e].to_vec();
 
@@ -1059,9 +1017,9 @@ mod tests {
             .map(sig)
             .collect();
         let bias = w("blk.0.exp_probs_b.bias");
-        let mut order: Vec<usize> = (0..m.n_expert).collect();
+        let mut order: Vec<usize> = (0..m.sizes.n_expert).collect();
         order.sort_by(|&a, &b| (probs[b] + bias[b]).total_cmp(&(probs[a] + bias[a])));
-        let chosen = &order[..m.n_used];
+        let chosen = &order[..m.sizes.n_used];
         let total: f32 = chosen.iter().map(|&i| probs[i]).sum();
         let (gx, ux, dx) = (
             w("blk.0.ffn_gate_exps.weight"),

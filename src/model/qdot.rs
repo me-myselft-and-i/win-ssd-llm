@@ -7,6 +7,7 @@
 //! callers decode the row instead: a portable version of these kernels was
 //! measured slower than that.
 
+use crate::metal::compute::dot_f32_lanes;
 use crate::model::gguf::GgmlType;
 
 /// An input vector plus what the kernels precompute from it once: the sum
@@ -81,6 +82,29 @@ pub fn dot(dtype: GgmlType, row: &[u8], p: &Prepared) -> Option<f32> {
     None
 }
 
+/// `row` · each of the `out.len()` vectors stored one after another in `xs`.
+pub fn dots_f32(row: &[f32], xs: &[f32], out: &mut [f32]) {
+    let n = row.len();
+    assert!(xs.len() >= n * out.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && n > 0 {
+        let (fours, rest) = out.as_chunks_mut::<4>();
+        for (o, x) in fours.iter_mut().zip(xs.chunks_exact(4 * n)) {
+            // SAFETY: AVX2/FMA are present and `x` holds 4 × `row.len()`.
+            *o = unsafe { avx2::dot4_f32(row, x) };
+        }
+        let xs = &xs[4 * n * fours.len()..];
+        for (o, x) in rest.iter_mut().zip(xs.chunks_exact(n)) {
+            // SAFETY: AVX2/FMA are present and `x` is as long as `row`.
+            *o = unsafe { avx2::dot_f32(row, x) };
+        }
+        return;
+    }
+    for (t, o) in out.iter_mut().enumerate() {
+        *o = dot_f32_lanes(row, &xs[t * n..][..n]);
+    }
+}
+
 fn has_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -110,6 +134,60 @@ mod avx2 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
         _mm_cvtss_f32(s)
+    }
+
+    /// `a` · `b`.
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be available; `b` is at least as long as `a`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let wide = a.len() / 32 * 32;
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for i in (0..wide).step_by(32) {
+            for (k, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: i + 8k + 8 <= wide <= both lengths.
+                unsafe {
+                    let va = _mm256_loadu_ps(a.as_ptr().add(i + 8 * k));
+                    let vb = _mm256_loadu_ps(b.as_ptr().add(i + 8 * k));
+                    *acc = _mm256_fmadd_ps(va, vb, *acc);
+                }
+            }
+        }
+        let [p, q, r, s] = acc;
+        let sum = hsum(_mm256_add_ps(_mm256_add_ps(p, q), _mm256_add_ps(r, s)));
+        let tail = a[wide..].iter().zip(&b[wide..]).map(|(a, b)| a * b);
+        sum + tail.sum::<f32>()
+    }
+
+    /// `a` · each of the four vectors stored one after another in `xs`,
+    /// reading `a` once.
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be available; `xs` holds 4 × `a.len()` values.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot4_f32(a: &[f32], xs: &[f32]) -> [f32; 4] {
+        let n = a.len();
+        let wide = n / 16 * 16;
+        let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+        for i in (0..wide).step_by(16) {
+            // SAFETY: i + 16 <= wide <= n, and xs holds 4·n values.
+            unsafe {
+                let v0 = _mm256_loadu_ps(a.as_ptr().add(i));
+                let v1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+                for (t, acc) in acc.iter_mut().enumerate() {
+                    let x = xs.as_ptr().add(t * n + i);
+                    acc[0] = _mm256_fmadd_ps(v0, _mm256_loadu_ps(x), acc[0]);
+                    acc[1] = _mm256_fmadd_ps(v1, _mm256_loadu_ps(x.add(8)), acc[1]);
+                }
+            }
+        }
+        let mut out = [0.0; 4];
+        for (t, (o, [p, q])) in out.iter_mut().zip(acc).enumerate() {
+            let tail = a[wide..].iter().zip(&xs[t * n + wide..]);
+            *o = hsum(_mm256_add_ps(p, q)) + tail.map(|(a, x)| a * x).sum::<f32>();
+        }
+        out
     }
 
     /// 8 bytes at `p` as 8 i32 lanes.
@@ -294,6 +372,23 @@ mod tests {
     use crate::model::dequant::fixtures::FIXTURES;
     use crate::model::dequant::test_util::matrix;
     use crate::model::dequant::{dequantize, row_bytes};
+
+    #[test]
+    fn test_dots_f32_matches_plain_dot_products() {
+        for n in [1usize, 15, 16, 47, 256, 1408] {
+            for count in [0usize, 1, 3, 4, 9] {
+                let f = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 64.0;
+                let row: Vec<f32> = (0..n).map(f).collect();
+                let xs: Vec<f32> = (0..n * count).map(|i| f(i * 7 + 3)).collect();
+                let mut out = vec![0.0; count];
+                dots_f32(&row, &xs, &mut out);
+                for (t, got) in out.iter().enumerate() {
+                    let want: f32 = row.iter().zip(&xs[t * n..]).map(|(a, b)| a * b).sum();
+                    assert!((got - want).abs() < 1e-3, "{n} {t}: {got} vs {want}");
+                }
+            }
+        }
+    }
 
     /// Fused dots must match decoding the row and taking the dot product, on
     /// blocks quantized by llama.cpp's reference implementation.

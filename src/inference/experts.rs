@@ -1,6 +1,7 @@
 //! Mixture-of-experts feed-forwards with an always-on shared expert, as in
-//! Qwen3-Next (`qwen3next`) and GLM-4.5 (`glm4moe`), and the dense SwiGLU
-//! feed-forward those models use on their other layers.
+//! Qwen3-Next (`qwen3next`), GLM-4.5 (`glm4moe`) and DeepSeek-V2
+//! (`deepseek2`), and the dense SwiGLU feed-forward those models use on
+//! their other layers.
 //!
 //! The routed experts are read still quantized from the memory-mapped GGUF
 //! files, and only the experts the router picks are decoded. The shared
@@ -11,14 +12,17 @@
 use crate::inference::hot_experts::{HotExperts, MAX_SWAPS, PROMPT_SWAPS};
 use crate::inference::qmatmul::{matmul_many, matvec_many, QMat};
 use crate::inference::qwen3next::{gpu_for, sigmoid, silu, softmax, take2};
+use crate::inference::weights::Weights;
 use crate::metal::compute::dot_f32_lanes as dot;
+use crate::model::split_gguf::TensorRef;
 use anyhow::Result;
 
 /// How the router's logits become the chosen experts and their weights.
 pub(super) enum Routing {
-    /// Qwen3-Next: softmax over all experts, the top `k`, their
-    /// probabilities renormalized to sum to 1.
-    Softmax,
+    /// Softmax over all experts; the top `k`, weighted by their
+    /// probabilities, renormalized to sum to 1 when `norm` (Qwen3-Next, not
+    /// DeepSeek-V2), then scaled.
+    Softmax { norm: bool, scale: f32 },
     /// GLM-4.5 (llama.cpp's sigmoid gating with `exp_probs_b`): a sigmoid
     /// per expert; the top `k` by probability plus `bias`, weighted by
     /// their unbiased probabilities, renormalized when `norm`, then scaled.
@@ -34,11 +38,17 @@ impl Routing {
     pub(super) fn route(&self, logits: &mut [f32], k: usize) -> Vec<(usize, f32)> {
         let mut order: Vec<usize> = (0..logits.len()).collect();
         match self {
-            Self::Softmax => {
+            Self::Softmax { norm, scale } => {
                 softmax(logits);
                 order.select_nth_unstable_by(k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
-                let total: f32 = order[..k].iter().map(|&i| logits[i]).sum();
-                order[..k].iter().map(|&i| (i, logits[i] / total)).collect()
+                let total = match norm {
+                    true => order[..k].iter().map(|&i| logits[i]).sum::<f32>(),
+                    false => 1.0,
+                };
+                order[..k]
+                    .iter()
+                    .map(|&i| (i, logits[i] / total * scale))
+                    .collect()
             }
             Self::Sigmoid { bias, norm, scale } => {
                 logits.iter_mut().for_each(|l| *l = sigmoid(*l));
@@ -85,7 +95,51 @@ pub(super) struct Moe<'a> {
     pub hot: Option<std::sync::Mutex<HotExperts>>,
 }
 
+/// The sizes of a mixture of experts.
+#[derive(Debug, Clone)]
+pub struct MoeSizes {
+    pub n_expert: usize,
+    /// Experts used per token.
+    pub n_used: usize,
+    /// Width of each routed expert; the shared expert is `n_shared` times it.
+    pub n_ff_exp: usize,
+    pub n_shared: usize,
+}
+
+impl MoeSizes {
+    pub fn is_valid(&self) -> bool {
+        self.n_used > 0 && self.n_used <= self.n_expert && self.n_ff_exp > 0 && self.n_shared > 0
+    }
+}
+
 impl<'a> Moe<'a> {
+    /// Layer `il`'s experts with an ungated shared expert, as GLM-4.5 and
+    /// DeepSeek store them.
+    pub fn load<F: Fn(&str) -> Option<TensorRef<'a>>>(
+        w: &Weights<F>,
+        il: usize,
+        e: usize,
+        m: &MoeSizes,
+        routing: Routing,
+    ) -> Result<Self> {
+        let mat = |s: &str, cols, rows| w.mat(&format!("blk.{il}.{s}.weight"), cols, rows);
+        let (x, ff, sh) = (m.n_expert, m.n_ff_exp, m.n_ff_exp * m.n_shared);
+        Ok(Self {
+            router: mat("ffn_gate_inp", e, x)?,
+            routing,
+            n_used: m.n_used,
+            gate_exps: mat("ffn_gate_exps", e, x * ff)?,
+            up_exps: mat("ffn_up_exps", e, x * ff)?,
+            down_exps: mat("ffn_down_exps", ff, x * e)?,
+            gate_sh: mat("ffn_gate_shexp", e, sh)?,
+            up_sh: mat("ffn_up_shexp", e, sh)?,
+            down_sh: mat("ffn_down_shexp", sh, e)?,
+            sh_gate: None,
+            gpu: false,
+            hot: None,
+        })
+    }
+
     fn n_expert(&self) -> usize {
         self.router.rows
     }
@@ -273,11 +327,7 @@ impl<'a> Moe<'a> {
     /// once for all the tokens routed to it.
     pub fn forward_batch(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
         let (ff, e, n_expert) = (self.down_exps.cols, self.gate_exps.cols, self.n_expert());
-        let [mut logits, sh_g, sh_u] = take3(matmul_many(&[
-            (self.router, h, n),
-            (self.gate_sh, h, n),
-            (self.up_sh, h, n),
-        ])?);
+        let mut logits = matmul_many(&[(self.router, h, n)])?.remove(0);
 
         // Group the tokens by the experts they are routed to.
         let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_expert];
@@ -290,7 +340,8 @@ impl<'a> Moe<'a> {
             }
         }
         // The prompt's experts warm the hot set for the reply.
-        if let Some(gpu) = gpu_for(&self.shared()).filter(|_| self.gpu) {
+        let gpu = gpu_for(&self.shared()).filter(|_| self.gpu);
+        if let Some(gpu) = gpu {
             self.update_hot(gpu, &chosen, PROMPT_SWAPS);
         }
         let used: Vec<usize> = (0..n_expert)
@@ -306,34 +357,49 @@ impl<'a> Moe<'a> {
             })
             .collect();
 
-        let mut jobs = Vec::with_capacity(2 * used.len());
-        for (&x, input) in used.iter().zip(&inputs) {
-            let m = by_expert[x].len();
-            jobs.push((self.gate_exps.rows(x * ff, ff), input.as_slice(), m));
-            jobs.push((self.up_exps.rows(x * ff, ff), input.as_slice(), m));
-        }
-        let gu = matmul_many(&jobs)?;
-        let acts: Vec<Vec<f32>> = gu
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[g, u]| swiglu(g, u))
-            .collect();
-        let sh_act = swiglu(&sh_g, &sh_u);
-
-        let mut jobs: Vec<(QMat, &[f32], usize)> = used
-            .iter()
-            .zip(&acts)
-            .map(|(&x, a)| {
-                (
-                    self.down_exps.rows(x * e, e),
-                    a.as_slice(),
-                    by_expert[x].len(),
-                )
-            })
-            .collect();
-        jobs.push((self.down_sh, &sh_act, n));
-        let outs = matmul_many(&jobs)?;
+        let routed = || -> Result<Vec<Vec<f32>>> {
+            let mut jobs = Vec::with_capacity(2 * used.len());
+            for (&x, input) in used.iter().zip(&inputs) {
+                let m = by_expert[x].len();
+                jobs.push((self.gate_exps.rows(x * ff, ff), input.as_slice(), m));
+                jobs.push((self.up_exps.rows(x * ff, ff), input.as_slice(), m));
+            }
+            let gu = matmul_many(&jobs)?;
+            let acts: Vec<Vec<f32>> = gu
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[g, u]| swiglu(g, u))
+                .collect();
+            let jobs: Vec<(QMat, &[f32], usize)> = used
+                .iter()
+                .zip(&acts)
+                .map(|(&x, a)| {
+                    let down = self.down_exps.rows(x * e, e);
+                    (down, a.as_slice(), by_expert[x].len())
+                })
+                .collect();
+            matmul_many(&jobs)
+        };
+        // The shared expert runs on the GPU next to the CPU's routed ones.
+        let (shared, outs) = match gpu {
+            Some(gpu) => {
+                let [gate, up, down] = self.shared().map(QMat::gpu);
+                crate::parallel::run_beside(|| gpu.ffn_q(&gate, &up, &down, h, n), routed)
+            }
+            None => (None, routed()),
+        };
+        let outs = outs?;
+        let shared = match shared {
+            Some(y) => y,
+            None => Dense {
+                gate: self.gate_sh,
+                up: self.up_sh,
+                down: self.down_sh,
+                gpu: false,
+            }
+            .forward(h, n)?,
+        };
 
         let mut y = vec![0.0; n * e];
         for (&x, o) in used.iter().zip(&outs) {
@@ -343,7 +409,6 @@ impl<'a> Moe<'a> {
                 }
             }
         }
-        let shared = outs.last().expect("shared expert output");
         for t in 0..n {
             let g = self.shared_weight(&h[t * e..][..e]);
             for (y, &o) in y[t * e..][..e].iter_mut().zip(&shared[t * e..][..e]) {
@@ -485,7 +550,11 @@ mod tests {
     #[test]
     fn test_softmax_routing_renormalizes_the_top_k() {
         let mut l = [0.0f32, 2.0, 1.0, -1.0];
-        let r = Routing::Softmax.route(&mut l, 2);
+        let norm = Routing::Softmax {
+            norm: true,
+            scale: 1.0,
+        };
+        let r = norm.route(&mut l, 2);
         let mut ids: Vec<usize> = r.iter().map(|&(x, _)| x).collect();
         ids.sort();
         assert_eq!(ids, [1, 2]);
@@ -493,6 +562,21 @@ mod tests {
         assert!((total - 1.0).abs() < 1e-6);
         let w1 = r.iter().find(|&&(x, _)| x == 1).unwrap().1;
         assert!((w1 - 1.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-6);
+    }
+
+    /// DeepSeek-V2 keeps the probabilities over all experts as weights.
+    #[test]
+    fn test_softmax_routing_without_renormalizing() {
+        let logits = [0.0f32, 2.0, 1.0, -1.0];
+        let total: f32 = logits.iter().map(|l| l.exp()).sum();
+        let plain = Routing::Softmax {
+            norm: false,
+            scale: 0.5,
+        };
+        for (x, w) in plain.route(&mut logits.clone(), 2) {
+            assert!(x == 1 || x == 2);
+            assert!((w - logits[x].exp() / total * 0.5).abs() < 1e-6, "{x}: {w}");
+        }
     }
 
     /// The bias changes which experts are chosen but not their weights.

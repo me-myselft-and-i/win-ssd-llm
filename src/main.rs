@@ -293,9 +293,10 @@ enum Commands {
         #[arg(long)]
         template: Option<String>,
 
-        /// Repetition penalty
-        #[arg(long, default_value_t = 1.1)]
-        repetition_penalty: f32,
+        /// Repetition penalty (default: 1.1, or 1.0 for GLM-4.7, whose
+        /// long thinking a penalty derails)
+        #[arg(long)]
+        repetition_penalty: Option<f32>,
 
         /// Path to LoRA adapter GGUF file(s) — can be specified multiple times
         #[arg(long = "lora")]
@@ -990,6 +991,9 @@ fn main() -> Result<()> {
             let gguf = model::gguf::GgufFile::open(&model)?;
             inference::check_arch(gguf.architecture(), true)?;
             if inference::qwen3next::supports_arch(gguf.architecture()) {
+                let template = inference::qwen3next::Template::for_gguf(&gguf);
+                let repetition_penalty =
+                    repetition_penalty.unwrap_or(template.repetition_penalty());
                 let sampler = inference::sampler::Sampler::with_penalties(
                     temperature,
                     top_k,
@@ -1045,7 +1049,7 @@ fn main() -> Result<()> {
                 max_tokens,
                 system_prompt: system,
                 template: template_format,
-                repetition_penalty,
+                repetition_penalty: repetition_penalty.unwrap_or(1.1),
                 frequency_penalty: 0.0,
                 presence_penalty: 0.0,
             };

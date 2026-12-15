@@ -32,6 +32,14 @@ pub enum ChatTemplateFormat {
     Phi3,
     /// GLM-4: `[gMASK]<sop><|user|>\ncontent<|assistant|>\n`, no end tags
     Glm4,
+    /// GLM-4.7: `[gMASK]<sop><|user|>content<|assistant|>`, with the thinking
+    /// left out of earlier replies (`<|assistant|></think>content`)
+    Glm47,
+    /// DeepSeek-V2: `User: content\n\nAssistant:`, replies end with
+    /// `<｜end▁of▁sentence｜>`
+    DeepSeek2,
+    /// DeepSeek-V2.5 and later: `<｜User｜>content<｜Assistant｜>`
+    DeepSeek3,
     /// No template — just concatenate message content
     Raw,
 }
@@ -90,7 +98,12 @@ impl ChatTemplateFormat {
             ChatTemplateFormat::Gemma => vec!["<end_of_turn>".to_string()],
             ChatTemplateFormat::Gemma4 => vec!["<turn|>".to_string()],
             ChatTemplateFormat::Phi3 => vec!["<|end|>".to_string()],
-            ChatTemplateFormat::Glm4 => vec!["<|user|>".to_string(), "<|observation|>".to_string()],
+            ChatTemplateFormat::Glm4 | ChatTemplateFormat::Glm47 => {
+                vec!["<|user|>".to_string(), "<|observation|>".to_string()]
+            }
+            ChatTemplateFormat::DeepSeek2 | ChatTemplateFormat::DeepSeek3 => {
+                vec!["<｜end▁of▁sentence｜>".to_string()]
+            }
             ChatTemplateFormat::Raw => vec![],
         }
     }
@@ -107,6 +120,9 @@ pub fn format_chat(messages: &[ChatMessage], format: ChatTemplateFormat) -> Stri
         ChatTemplateFormat::Gemma4 => format_gemma4(messages),
         ChatTemplateFormat::Phi3 => format_phi3(messages),
         ChatTemplateFormat::Glm4 => format_glm4(messages),
+        ChatTemplateFormat::Glm47 => format_glm47(messages),
+        ChatTemplateFormat::DeepSeek2 => format_deepseek2(messages),
+        ChatTemplateFormat::DeepSeek3 => format_deepseek3(messages),
         ChatTemplateFormat::Raw => format_raw(messages),
     }
 }
@@ -259,6 +275,57 @@ fn format_glm4(messages: &[ChatMessage]) -> String {
     prompt
 }
 
+/// A reply without its thinking, for the conversation history.
+pub fn without_thinking(reply: &str) -> &str {
+    reply.rsplit("</think>").next().unwrap_or(reply).trim()
+}
+
+/// GLM-4.7's template without tools, with thinking on (its default).
+fn format_glm47(messages: &[ChatMessage]) -> String {
+    let mut prompt = String::from("[gMASK]<sop>");
+    for msg in messages {
+        let text = &msg.content;
+        prompt.push_str(&match msg.role {
+            Role::System => format!("<|system|>{text}"),
+            Role::User => format!("<|user|>{text}"),
+            Role::Assistant => format!("<|assistant|></think>{}", without_thinking(text)),
+            Role::Tool => format!("<|observation|><tool_response>{text}</tool_response>"),
+        });
+    }
+    prompt.push_str("<|assistant|><think>");
+    prompt
+}
+
+/// DeepSeek-V2's template (llama.cpp's `deepseek2`).
+fn format_deepseek2(messages: &[ChatMessage]) -> String {
+    let mut prompt = String::new();
+    for msg in messages {
+        let text = &msg.content;
+        prompt.push_str(&match msg.role {
+            Role::System => format!("{text}\n\n"),
+            Role::User | Role::Tool => format!("User: {text}\n\n"),
+            Role::Assistant => format!("Assistant: {text}<｜end▁of▁sentence｜>"),
+        });
+    }
+    prompt.push_str("Assistant:");
+    prompt
+}
+
+/// DeepSeek-V2.5's template (llama.cpp's `deepseek3`).
+fn format_deepseek3(messages: &[ChatMessage]) -> String {
+    let mut prompt = String::new();
+    for msg in messages {
+        let text = &msg.content;
+        prompt.push_str(&match msg.role {
+            Role::System => format!("{text}\n\n"),
+            Role::User | Role::Tool => format!("<｜User｜>{text}"),
+            Role::Assistant => format!("<｜Assistant｜>{text}<｜end▁of▁sentence｜>"),
+        });
+    }
+    prompt.push_str("<｜Assistant｜>");
+    prompt
+}
+
 fn format_raw(messages: &[ChatMessage]) -> String {
     messages
         .iter()
@@ -344,6 +411,26 @@ mod tests {
         assert!(result.contains("<|user|>"));
         assert!(result.contains("<|end|>"));
         assert!(result.ends_with("<|assistant|>\n"));
+    }
+
+    #[test]
+    fn test_glm47_and_deepseek_formats() {
+        let mut msgs = make_messages();
+        msgs.truncate(2);
+        assert_eq!(
+            format_chat(&msgs, ChatTemplateFormat::Glm47),
+            "[gMASK]<sop><|system|>You are helpful.<|user|>Hello<|assistant|><think>"
+        );
+        assert_eq!(
+            format_chat(&msgs, ChatTemplateFormat::DeepSeek2),
+            "You are helpful.\n\nUser: Hello\n\nAssistant:"
+        );
+        assert_eq!(
+            format_chat(&msgs, ChatTemplateFormat::DeepSeek3),
+            "You are helpful.\n\n<｜User｜>Hello<｜Assistant｜>"
+        );
+        assert_eq!(without_thinking("<think>a</think>\n\nb "), "b");
+        assert_eq!(without_thinking("plain"), "plain");
     }
 
     #[test]
