@@ -210,6 +210,7 @@ pub fn matmul_many(jobs: &[(QMat, &[f32], usize)]) -> Result<Vec<Vec<f32>>> {
 pub(crate) fn random_quant_matrix(dtype: GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
     let (block, scales): (usize, &[usize]) = match dtype {
         GgmlType::Q4_0 => (18, &[0]),
+        GgmlType::Q5_0 => (22, &[0]),
         GgmlType::Q8_0 => (34, &[0]),
         GgmlType::Q4K => (144, &[0, 2]),
         GgmlType::Q5K => (176, &[0, 2]),

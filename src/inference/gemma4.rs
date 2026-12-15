@@ -21,7 +21,8 @@
 
 use crate::inference::qmatmul::{project_cpu, QMat};
 use crate::inference::qwen3next::{
-    gpu_for, project, rms_norm, softmax, take2, LayerState, State, PREFILL_CHUNK,
+    gpu_for, gpu_prefix, print_gpu_split, project, rms_norm, softmax, take2, LayerState, State,
+    PREFILL_CHUNK,
 };
 use crate::metal::compute::dot_f32_lanes as dot;
 use crate::model::dequant::{dequantize, dequantize_into};
@@ -224,26 +225,10 @@ impl<'a> Layer<'a> {
     }
 }
 
-/// Plan which layers run on the GPU, as `qwen3next::plan_gpu_layers` does:
-/// the first ones, made resident in order until one doesn't fit or the
-/// `--gpu-layers` limit is reached.
+/// Plan which layers run on the GPU (see [`gpu_prefix`]).
 fn plan_gpu_layers(layers: &mut [Layer]) -> Option<usize> {
-    let gpu = crate::cuda::CudaGpu::global()?;
-    let limit = crate::cuda::gpu_layer_limit().unwrap_or(usize::MAX);
-    let mut n = 0;
-    for layer in layers.iter_mut().take(limit) {
-        let ms: Vec<_> = layer
-            .gpu_matrices()
-            .into_iter()
-            .filter(|m| crate::cuda::has_quant_kernel(m.dtype))
-            .map(QMat::gpu)
-            .collect();
-        if !ms.is_empty() && !gpu.ensure_resident(&ms) {
-            break;
-        }
-        layer.gpu = true;
-        n += 1;
-    }
+    let n = gpu_prefix(layers.iter().map(|l| l.gpu_matrices()))?;
+    layers[..n].iter_mut().for_each(|l| l.gpu = true);
     Some(n)
 }
 
@@ -474,17 +459,7 @@ impl<'a> Gemma4<'a> {
                     softcap: c.softcap,
                 });
             }
-            let why = if n == layers.len() {
-                "all of them"
-            } else if Some(n) == crate::cuda::gpu_layer_limit() {
-                "the --gpu-layers limit"
-            } else {
-                "as many as fit"
-            };
-            println!(
-                "GPU/CPU split: layers 0..{n} on the GPU ({why}), {} on the CPU",
-                layers.len() - n
-            );
+            print_gpu_split(n, layers.len());
             if let Some(gpu) = gpu_for(&[output]) {
                 gpu.ensure_resident(&[output.gpu()]);
             }

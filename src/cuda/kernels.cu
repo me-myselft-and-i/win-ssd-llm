@@ -143,8 +143,10 @@ extern "C" __global__ void silu_mul(float* __restrict__ g, const float* __restri
 // Quantized weights, kept in VRAM in their GGUF block layout.
 //
 // Every format below is read in "superblocks" of 256 weights (one K-quant
-// block, or eight 32-weight blocks), so in_dim must be a multiple of 256. A
-// warp handles one output row and one superblock per step: lane L decodes
+// block, or eight 32-weight blocks), so in_dim must be a multiple of 256,
+// except for the 32-weight formats (Q4_0, Q5_0, Q8_0): their rows may end in a
+// partial superblock, and in_dim need only be a multiple of 32. A warp
+// handles one output row and one superblock per step: lane L decodes
 // weights 8L..8L+7 of it into registers and multiplies them with the inputs.
 // The layouts match src/model/dequant.rs.
 // ---------------------------------------------------------------------------
@@ -153,7 +155,8 @@ typedef unsigned char u8;
 
 // Wide loads: one 8-byte read instead of eight 1-byte reads. Superblocks of
 // Q4_K/Q5_K are 144/176 bytes (multiples of 16), so their fields are 8-byte
-// aligned; the 18/34/210-byte blocks of Q4_0/Q8_0/Q6_K are 2-byte aligned.
+// aligned; the 18/22/34/210-byte blocks of Q4_0/Q5_0/Q8_0/Q6_K are 2-byte
+// aligned.
 typedef unsigned long long u64;
 
 __device__ __forceinline__ u64 ld8_a8(const u8* p) {
@@ -188,6 +191,25 @@ struct FmtQ4_0 {
         int sh = (o >> 4) * 4;             // elements 16..31 are high nibbles
         #pragma unroll
         for (int i = 0; i < 8; i++) w[i] = qf<8>((byte_at(q, i) >> sh) & 15) * d;
+    }
+};
+
+// Q5_0: 8 blocks of {d f16, qh u32, qs[16]}; w = (q - 16) * d, where q is
+// a nibble as in Q4_0 plus bit i of qh as its fifth bit for element i.
+struct FmtQ5_0 {
+    static const int SB = 8 * 22;
+    __device__ static void dec(const u8* sb, int lane, float* w) {
+        const u8* b = sb + (lane >> 2) * 22;
+        float d = h2f_a2(b);
+        const unsigned short* h = reinterpret_cast<const unsigned short*>(b + 2);
+        unsigned qh = (unsigned)h[0] | ((unsigned)h[1] << 16);
+        int o = (lane & 3) * 8;            // element within the 32-block
+        u64 q = ld8_a2(b + 6 + (o & 15));
+        int sh = (o >> 4) * 4;             // elements 16..31 are high nibbles
+        unsigned hb = qh >> o;
+        #pragma unroll
+        for (int i = 0; i < 8; i++)
+            w[i] = qf<16>(((byte_at(q, i) >> sh) & 15) | (((hb >> i) & 1) << 4)) * d;
     }
 };
 
@@ -290,19 +312,25 @@ __device__ __forceinline__ void qmatmul(const u8* __restrict__ W, const float* _
     if (row >= out_dim) return;
     int nt = min(TT, n_tok - t0);
     int nsb = in_dim >> 8;
-    const u8* wr = W + (size_t)row * nsb * F::SB;
+    // A row is in_dim / 256 superblocks of SB bytes; for the 32-weight
+    // formats a partial one at the end makes that in_dim * SB / 256 too.
+    const u8* wr = W + (size_t)row * ((size_t)in_dim * F::SB >> 8);
     const float* xb = X + (size_t)t0 * in_dim;
     float acc[TT];
     #pragma unroll
     for (int t = 0; t < TT; t++) acc[t] = 0.0f;
-    for (int s = 0; s < nsb; s++) {
+    // The partial superblock, if any, is a last step in which only the
+    // lanes inside the row's in_dim % 256 weights take part.
+    int steps = nsb + ((in_dim & 255) != 0);
+    for (int s = 0; s < steps; s++) {
+        int e = (s << 8) + (lane << 3);
+        if (e >= in_dim) break;
         float w[8];
         F::dec(wr + (size_t)s * F::SB, lane, w);
-        int e = (s << 8) + (lane << 3);
         #pragma unroll
         for (int t = 0; t < TT; t++) {
             if (t < nt) {
-                // 32-byte aligned: in_dim % 256 == 0 and e % 8 == 0.
+                // 32-byte aligned: in_dim % 8 == 0 and e % 8 == 0.
                 const float4* x4 = reinterpret_cast<const float4*>(xb + (size_t)t * in_dim + e);
                 float4 a = x4[0], c = x4[1];
                 acc[t] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w
@@ -484,6 +512,7 @@ struct GroupPtrs {
 
 QUANT_KERNELS(q4_0, FmtQ4_0)
 QUANT_KERNELS(q8_0, FmtQ8_0)
+QUANT_KERNELS(q5_0, FmtQ5_0)
 QUANT_KERNELS(q4_k, FmtQ4_K)
 QUANT_KERNELS(q5_k, FmtQ5_K)
 QUANT_KERNELS(q6_k, FmtQ6_K)

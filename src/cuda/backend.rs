@@ -50,6 +50,7 @@ enum QFmt {
     Q4K,
     Q5K,
     Q6K,
+    Q5_0,
 }
 
 /// Most matrices in one grouped matvec launch (`GROUP_MAX` in kernels.cu).
@@ -66,7 +67,7 @@ struct GroupPtrs([u64; GROUP_MAX]);
 unsafe impl DeviceRepr for GroupPtrs {}
 
 /// Kernel name suffixes, indexed by `QFmt as usize`.
-const QFMT_NAMES: [&str; 5] = ["q4_0", "q8_0", "q4_k", "q5_k", "q6_k"];
+const QFMT_NAMES: [&str; 6] = ["q4_0", "q8_0", "q4_k", "q5_k", "q6_k", "q5_0"];
 
 impl QFmt {
     /// Output rows each warp of the single-token kernels (`matvec_*`,
@@ -78,6 +79,16 @@ impl QFmt {
         }
     }
 
+    /// What a row's length must be a multiple of for the kernels: whole
+    /// blocks for the 32-weight formats (the kernels handle a partial last
+    /// superblock), whole superblocks for the others.
+    fn row_multiple(self) -> usize {
+        match self {
+            Self::Q4_0 | Self::Q5_0 | Self::Q8_0 => 32,
+            _ => QK_SUPER,
+        }
+    }
+
     fn of(dtype: GgmlType) -> Option<Self> {
         Some(match dtype {
             GgmlType::Q4_0 => Self::Q4_0,
@@ -85,6 +96,7 @@ impl QFmt {
             GgmlType::Q4K => Self::Q4K,
             GgmlType::Q5K => Self::Q5K,
             GgmlType::Q6K => Self::Q6K,
+            GgmlType::Q5_0 => Self::Q5_0,
             _ => return None,
         })
     }
@@ -130,7 +142,8 @@ struct DecodeKeys {
 /// The format a matrix is kept in on the GPU: its own, when there is a
 /// kernel for it and its rows are whole superblocks; otherwise fp16.
 fn device_format(m: &QMatrix) -> Option<QFmt> {
-    QFmt::of(m.dtype).filter(|_| m.cols.is_multiple_of(QK_SUPER) && m.data.len().is_multiple_of(2))
+    QFmt::of(m.dtype)
+        .filter(|f| m.cols.is_multiple_of(f.row_multiple()) && m.data.len().is_multiple_of(2))
 }
 
 fn device_bytes(m: &QMatrix) -> usize {
@@ -921,7 +934,8 @@ impl Inner {
                 b.arg(buf).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&nt_i);
                 // SAFETY: argument types and order match the `QUANT_KERNELS`
                 // kernels; buf holds out_dim rows of in_dim weights in `fmt`
-                // (in_dim % 256 == 0), x n_tok*in_dim and y n_tok*out_dim.
+                // (in_dim % fmt.row_multiple() == 0), x n_tok*in_dim and y
+                // n_tok*out_dim.
                 unsafe { b.launch(cfg) }?;
                 Ok(())
             }
@@ -1949,6 +1963,7 @@ fn self_test(gpu: &CudaGpu) -> Result<(), String> {
         GgmlType::Q4K,
         GgmlType::Q5K,
         GgmlType::Q6K,
+        GgmlType::Q5_0,
     ]
     .into_iter()
     .enumerate()
@@ -2160,8 +2175,9 @@ mod tests {
         }
     }
 
-    const QUANT_TYPES: [GgmlType; 5] = [
+    const QUANT_TYPES: [GgmlType; 6] = [
         GgmlType::Q4_0,
+        GgmlType::Q5_0,
         GgmlType::Q8_0,
         GgmlType::Q4K,
         GgmlType::Q5K,
@@ -2242,24 +2258,54 @@ mod tests {
         }
     }
 
-    /// Rows that aren't whole 256-weight superblocks have no quantized
-    /// kernel: the matrix is decoded and kept as fp16 instead.
+    /// Q4_0, Q5_0 and Q8_0 rows that end in a partial superblock (GLM-4's
+    /// feed-forward is 13696 = 53.5 × 256 wide) stay quantized.
+    #[test]
+    fn test_cuda_32_weight_formats_take_partial_superblocks() {
+        let Some(g) = gpu() else { return };
+        for (rows, cols) in [(37, 288), (64, 32), (33, 13696)] {
+            for dtype in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q8_0] {
+                let data = random_quant_matrix(dtype, rows, cols, 5);
+                let m = QMatrix {
+                    data: &data,
+                    dtype,
+                    rows,
+                    cols,
+                };
+                assert!(device_format(&m).is_some());
+                for n_tok in [1, 5] {
+                    let xs = data_n(n_tok * cols, 6);
+                    let got = g.project_q(&[m], &xs, n_tok).expect("ran on GPU");
+                    assert_close_scaled(
+                        &got[0],
+                        &qmatmul_cpu(&m, &xs, n_tok),
+                        &format!("{dtype:?}, {rows}x{cols}, {n_tok} tokens"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// A format without a quantized kernel is decoded and kept as fp16.
     #[test]
     fn test_cuda_quantized_without_kernel_falls_back_to_fp16() {
         let Some(g) = gpu() else { return };
-        let (rows, cols) = (256, 288); // Q8_0 blocks are 32 wide; 288 % 256 != 0
-        let data = random_quant_matrix(GgmlType::Q8_0, rows, cols, 5);
+        let (rows, cols) = (256, 288);
+        let w = f16r(&data_n(rows * cols, 5));
+        let data: Vec<u8> = w
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
         let m = QMatrix {
             data: &data,
-            dtype: GgmlType::Q8_0,
+            dtype: GgmlType::F16,
             rows,
             cols,
         };
         assert!(device_format(&m).is_none());
         let xs = data_n(2 * cols, 6);
         let got = g.project_q(&[m], &xs, 2).expect("ran on GPU");
-        let w = crate::model::dequant::dequantize(&data, GgmlType::Q8_0, rows * cols).unwrap();
-        let want = crate::metal::compute::matmul_f32_cpu(&f16r(&w), &xs, 2, rows, cols);
+        let want = crate::metal::compute::matmul_f32_cpu(&w, &xs, 2, rows, cols);
         assert_close_scaled(&got[0], &want, "fp16 fallback");
     }
 
@@ -2447,6 +2493,7 @@ mod tests {
             GgmlType::F32,
             GgmlType::F16,
             GgmlType::Q4_0,
+            GgmlType::Q5_0,
             GgmlType::Q8_0,
             GgmlType::Q4K,
             GgmlType::Q5K,

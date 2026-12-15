@@ -8,6 +8,7 @@ pub mod chat_template;
 pub mod feed_forward;
 pub mod flash_attention;
 pub mod gemma4;
+pub mod glm4;
 pub mod gqa;
 pub mod grammar;
 pub mod h2o_cache;
@@ -73,7 +74,15 @@ mod tests {
 
     #[test]
     fn test_check_arch_accepts_supported_architectures() {
-        for arch in ["llama", "qwen3next", "qwen35", "qwen35moe", "qwen4exp"] {
+        for arch in [
+            "llama",
+            "qwen3next",
+            "qwen35",
+            "qwen35moe",
+            "qwen4exp",
+            "gemma4",
+            "glm4",
+        ] {
             check_arch(arch, true).unwrap();
         }
         check_arch("llama", false).unwrap();

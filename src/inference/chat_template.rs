@@ -7,6 +7,7 @@
 //! - Mistral/Mixtral ([INST] format)
 //! - Gemma (Google Gemma Instruct)
 //! - Phi-3 (<|user|> format)
+//! - GLM-4 ([gMASK]<sop><|user|> format)
 //! - Zephyr (same as ChatML with system handled separately)
 //! - Raw (no template, just concatenate content)
 
@@ -29,6 +30,8 @@ pub enum ChatTemplateFormat {
     Gemma4,
     /// `<|user|>\ncontent<|end|>\n<|assistant|>\n`
     Phi3,
+    /// GLM-4: `[gMASK]<sop><|user|>\ncontent<|assistant|>\n`, no end tags
+    Glm4,
     /// No template — just concatenate message content
     Raw,
 }
@@ -49,6 +52,8 @@ impl ChatTemplateFormat {
             ChatTemplateFormat::Gemma4
         } else if t.contains("<start_of_turn>") {
             ChatTemplateFormat::Gemma
+        } else if t.contains("[gmask]<sop>") {
+            ChatTemplateFormat::Glm4
         } else if t.contains("<|user|>") {
             ChatTemplateFormat::Phi3
         } else {
@@ -85,6 +90,7 @@ impl ChatTemplateFormat {
             ChatTemplateFormat::Gemma => vec!["<end_of_turn>".to_string()],
             ChatTemplateFormat::Gemma4 => vec!["<turn|>".to_string()],
             ChatTemplateFormat::Phi3 => vec!["<|end|>".to_string()],
+            ChatTemplateFormat::Glm4 => vec!["<|user|>".to_string(), "<|observation|>".to_string()],
             ChatTemplateFormat::Raw => vec![],
         }
     }
@@ -100,6 +106,7 @@ pub fn format_chat(messages: &[ChatMessage], format: ChatTemplateFormat) -> Stri
         ChatTemplateFormat::Gemma => format_gemma(messages),
         ChatTemplateFormat::Gemma4 => format_gemma4(messages),
         ChatTemplateFormat::Phi3 => format_phi3(messages),
+        ChatTemplateFormat::Glm4 => format_glm4(messages),
         ChatTemplateFormat::Raw => format_raw(messages),
     }
 }
@@ -234,6 +241,24 @@ fn format_phi3(messages: &[ChatMessage]) -> String {
     prompt
 }
 
+/// GLM-4's template without tools (llama.cpp's `chatglm4`): `[gMASK]<sop>`,
+/// then each message after its role tag; the reply follows `<|assistant|>`.
+/// Tool results go in `observation` turns.
+fn format_glm4(messages: &[ChatMessage]) -> String {
+    let mut prompt = String::from("[gMASK]<sop>");
+    for msg in messages {
+        let role = match msg.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "observation",
+        };
+        prompt.push_str(&format!("<|{role}|>\n{}", msg.content));
+    }
+    prompt.push_str("<|assistant|>\n");
+    prompt
+}
+
 fn format_raw(messages: &[ChatMessage]) -> String {
     messages
         .iter()
@@ -319,6 +344,20 @@ mod tests {
         assert!(result.contains("<|user|>"));
         assert!(result.contains("<|end|>"));
         assert!(result.ends_with("<|assistant|>\n"));
+    }
+
+    #[test]
+    fn test_glm4_format() {
+        let msgs = make_messages();
+        let result = format_chat(&msgs, ChatTemplateFormat::Glm4);
+        assert_eq!(
+            result,
+            "[gMASK]<sop><|system|>\nYou are helpful.<|user|>\nHello<|assistant|>\n"
+        );
+        assert_eq!(
+            ChatTemplateFormat::from_gguf_template("[gMASK]<sop>{% for m in messages %}<|user|>"),
+            ChatTemplateFormat::Glm4
+        );
     }
 
     #[test]
