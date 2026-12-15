@@ -556,11 +556,33 @@ pub struct Qwen3Next<'a> {
 /// Per-sequence state: the KV cache of attention layers and the conv and
 /// recurrent states of DeltaNet layers. The default is an empty placeholder,
 /// not a usable state: use [`Qwen3Next::new_state`].
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct State {
     pub pos: usize,
     pub(super) layers: Vec<LayerState>,
     pub(super) ple: Option<PleState>,
+    /// Tells states apart for copies kept elsewhere (Gemma 4's caches in
+    /// VRAM): a state only ever grows, and a clone gets a new id.
+    pub(super) id: u64,
+}
+
+impl State {
+    /// A new state's id (never 0).
+    pub(super) fn new_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Clone for State {
+    fn clone(&self) -> Self {
+        Self {
+            pos: self.pos,
+            layers: self.layers.clone(),
+            ple: self.ple.clone(),
+            id: Self::new_id(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -951,6 +973,7 @@ impl<'a> Qwen3Next<'a> {
             pos: 0,
             layers,
             ple: self.ple.as_ref().map(|p| p.new_state(width)),
+            id: State::new_id(),
         }
     }
 
@@ -2758,6 +2781,7 @@ mod tests {
                     idx: IndexState::default(),
                 }],
                 ple: None,
+                id: State::new_id(),
             },
             logits: logits.then(|| vec![0.0; 10]),
         }

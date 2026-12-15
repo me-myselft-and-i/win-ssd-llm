@@ -164,6 +164,15 @@ __device__ __forceinline__ u64 ld8_a2(const u8* p) {
     return (u64)h[0] | ((u64)h[1] << 16) | ((u64)h[2] << 32) | ((u64)h[3] << 48);
 }
 __device__ __forceinline__ int byte_at(u64 v, int i) { return (int)((v >> (8 * i)) & 0xff); }
+
+// (float)(v - off) for 0 <= v < 2^22, exactly, without an int-to-float
+// conversion (a slow instruction): 2^23 + v has v in its mantissa bits.
+template <int OFF>
+__device__ __forceinline__ float qf(int v) {
+    return __int_as_float(0x4B000000 | v) - (8388608.0f + (float)OFF);
+}
+// A signed byte (given as 0..255) as a float.
+__device__ __forceinline__ float i8f(int b) { return qf<128>(b ^ 0x80); }
 __device__ __forceinline__ float h2f_a2(const u8* p) {
     return h2f(*reinterpret_cast<const unsigned short*>(p));
 }
@@ -178,7 +187,7 @@ struct FmtQ4_0 {
         u64 q = ld8_a2(b + 2 + (o & 15));
         int sh = (o >> 4) * 4;             // elements 16..31 are high nibbles
         #pragma unroll
-        for (int i = 0; i < 8; i++) w[i] = (float)(((byte_at(q, i) >> sh) & 15) - 8) * d;
+        for (int i = 0; i < 8; i++) w[i] = qf<8>((byte_at(q, i) >> sh) & 15) * d;
     }
 };
 
@@ -190,14 +199,14 @@ struct FmtQ8_0 {
         float d = h2f_a2(b);
         u64 q = ld8_a2(b + 2 + (lane & 3) * 8);
         #pragma unroll
-        for (int i = 0; i < 8; i++) w[i] = (float)(signed char)byte_at(q, i) * d;
+        for (int i = 0; i < 8; i++) w[i] = i8f(byte_at(q, i)) * d;
     }
 };
 
 // Scale and min of sub-block j of a Q4_K/Q5_K block, from the block's first
-// 16 bytes (d, dmin, scales[12]) read as two 8-byte words.
-__device__ __forceinline__ void k4_scale_min(const u8* b, int j, float* scale, float* min) {
-    u64 lo = ld8_a8(b), hi = ld8_a8(b + 8);
+// 16 bytes (d, dmin, scales[12]) read as two 8-byte words (k4_scale_min_w
+// takes the words already loaded).
+__device__ __forceinline__ void k4_scale_min_w(u64 lo, u64 hi, int j, float* scale, float* min) {
     // scales[k] is byte 4 + k of the block.
     #define K4S(k) ((4 + (k)) < 8 ? byte_at(lo, 4 + (k)) : byte_at(hi, (k) - 4))
     int sc, mn;
@@ -214,6 +223,9 @@ __device__ __forceinline__ void k4_scale_min(const u8* b, int j, float* scale, f
     *scale = d * (float)sc;
     *min = dmin * (float)mn;
 }
+__device__ __forceinline__ void k4_scale_min(const u8* b, int j, float* scale, float* min) {
+    k4_scale_min_w(ld8_a8(b), ld8_a8(b + 8), j, scale, min);
+}
 
 // Q4_K (144 B): d, dmin, scales[12], qs[128]; 8 sub-blocks of 32.
 struct FmtQ4_K {
@@ -225,7 +237,7 @@ struct FmtQ4_K {
         u64 q = ld8_a8(b + 16 + (j >> 1) * 32 + (lane & 3) * 8);
         int sh = (j & 1) * 4;
         #pragma unroll
-        for (int i = 0; i < 8; i++) w[i] = scale * (float)((byte_at(q, i) >> sh) & 15) - min;
+        for (int i = 0; i < 8; i++) w[i] = scale * qf<0>((byte_at(q, i) >> sh) & 15) - min;
     }
 };
 
@@ -243,7 +255,7 @@ struct FmtQ5_K {
         #pragma unroll
         for (int i = 0; i < 8; i++) {
             int v = ((byte_at(q, i) >> sh) & 15) | (((byte_at(qh, i) >> j) & 1) << 4);
-            w[i] = scale * (float)v - min;
+            w[i] = scale * qf<0>(v) - min;
         }
     }
 };
@@ -262,7 +274,7 @@ struct FmtQ6_K {
         #pragma unroll
         for (int i = 0; i < 8; i++) {
             int v = ((byte_at(lo, i) >> lsh) & 15) | (((byte_at(hi, i) >> hsh) & 3) << 4);
-            w[i] = scale * (float)(v - 32);
+            w[i] = scale * qf<32>(v);
         }
     }
 };
@@ -305,6 +317,136 @@ __device__ __forceinline__ void qmatmul(const u8* __restrict__ W, const float* _
     }
 }
 
+// One token: Y[t0][row] = W[row] . X[t0]. The generic version is the tiled
+// one with a tile of one; formats can do better.
+template <class F>
+__device__ __forceinline__ void qmatvec(const u8* __restrict__ W, const float* __restrict__ X,
+                                        float* __restrict__ Y, int out_dim, int in_dim,
+                                        int n_tok, int t0) {
+    qmatmul<F, 1>(W, X, Y, out_dim, in_dim, n_tok, t0);
+}
+
+// Rows per warp of the Q4_K matvec (QFmt::rows_per_warp on the host).
+#define Q4K_ROWS 2
+
+// Q4_K: each lane reads 8 bytes of quants and uses both nibbles (16 weights
+// of two sub-blocks), so a warp covers two superblocks per step, and does so
+// for Q4K_ROWS rows at once: the inputs, read through L1 at 8 bytes per byte
+// of weights, are loaded once for all of them.
+// Sum_i (sc*q_i - mn)*x_i = sc*Sum q_i*x_i - mn*Sum x_i.
+template <>
+__device__ __forceinline__ void qmatvec<FmtQ4_K>(const u8* __restrict__ W,
+                                                 const float* __restrict__ X,
+                                                 float* __restrict__ Y, int out_dim, int in_dim,
+                                                 int n_tok, int t0) {
+    int row0 = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * Q4K_ROWS;
+    int lane = threadIdx.x & 31;
+    if (row0 >= out_dim || t0 >= n_tok) return;
+    int nr = min(Q4K_ROWS, out_dim - row0);
+    int nsb = in_dim >> 8;
+    size_t row_bytes = (size_t)nsb * FmtQ4_K::SB;
+    const u8* wr = W + (size_t)row0 * row_bytes;
+    const float* x = X + (size_t)t0 * in_dim;
+    int l16 = lane & 15;
+    int g = l16 >> 2, off = (l16 & 3) * 8;  // bytes 32g + off.. of the quants
+    float acc[Q4K_ROWS];
+    #pragma unroll
+    for (int r = 0; r < Q4K_ROWS; r++) acc[r] = 0.0f;
+    #pragma unroll 2
+    for (int s = lane >> 4; s < nsb; s += 2) {
+        u64 hl[Q4K_ROWS], hh[Q4K_ROWS], q[Q4K_ROWS];
+        #pragma unroll
+        for (int r = 0; r < Q4K_ROWS; r++) {
+            if (r < nr) {
+                const u8* b = wr + r * row_bytes + (size_t)s * FmtQ4_K::SB;
+                hl[r] = ld8_a8(b);
+                hh[r] = ld8_a8(b + 8);
+                q[r] = ld8_a8(b + 16 + g * 32 + off);
+            }
+        }
+        // Low nibbles: sub-block 2g, elements off..; high: 2g + 1.
+        const float4* x0 = reinterpret_cast<const float4*>(x + (s << 8) + g * 64 + off);
+        const float4* x1 = x0 + 8;
+        float4 a = x0[0], c = x0[1], d = x1[0], f = x1[1];
+        float xl[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+        float xh[8] = {d.x, d.y, d.z, d.w, f.x, f.y, f.z, f.w};
+        float sl = 0.0f, sh = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            sl += xl[i];
+            sh += xh[i];
+        }
+        #pragma unroll
+        for (int r = 0; r < Q4K_ROWS; r++) {
+            if (r < nr) {
+                float sc0, mn0, sc1, mn1;
+                k4_scale_min_w(hl[r], hh[r], 2 * g, &sc0, &mn0);
+                k4_scale_min_w(hl[r], hh[r], 2 * g + 1, &sc1, &mn1);
+                float dl = 0.0f, dh = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    int v = byte_at(q[r], i);
+                    dl += qf<0>(v & 15) * xl[i];
+                    dh += qf<0>(v >> 4) * xh[i];
+                }
+                acc[r] += sc0 * dl - mn0 * sl + sc1 * dh - mn1 * sh;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Q4K_ROWS; r++) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0 && r < nr) Y[(size_t)t0 * out_dim + row0 + r] = v;
+    }
+}
+
+// Q6_K: each lane reads 8 bytes of low quants and uses both nibbles
+// (elements r.. and r + 64.. of a 128-element half), with the 8 bytes of
+// high bits both share, so a warp covers two superblocks per step.
+template <>
+__device__ __forceinline__ void qmatvec<FmtQ6_K>(const u8* __restrict__ W,
+                                                 const float* __restrict__ X,
+                                                 float* __restrict__ Y, int out_dim, int in_dim,
+                                                 int n_tok, int t0) {
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= out_dim || t0 >= n_tok) return;
+    int nsb = in_dim >> 8;
+    const u8* wr = W + (size_t)row * nsb * FmtQ6_K::SB;
+    const float* x = X + (size_t)t0 * in_dim;
+    int l16 = lane & 15;
+    int half = l16 >> 3, r = (l16 & 7) * 8;  // low-quant bytes r.. of the half
+    int hsh = (r >> 5) * 2;                   // high bits of r..: shift, of r + 64..: + 4
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (int s = lane >> 4; s < nsb; s += 2) {
+        const u8* b = wr + (size_t)s * FmtQ6_K::SB;
+        u64 lo = ld8_a2(b + half * 64 + r);
+        u64 hi = ld8_a2(b + 128 + half * 32 + (r & 31));
+        float d = h2f_a2(b + 208);
+        const signed char* scales = reinterpret_cast<const signed char*>(b + 192);
+        float sc0 = d * (float)scales[half * 8 + (r >> 4)];
+        float sc1 = d * (float)scales[half * 8 + ((r + 64) >> 4)];
+        const float4* x0 = reinterpret_cast<const float4*>(x + (s << 8) + half * 128 + r);
+        const float4* x1 = x0 + 16;
+        float4 a = x0[0], c = x0[1], e = x1[0], f = x1[1];
+        float xl[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+        float xh[8] = {e.x, e.y, e.z, e.w, f.x, f.y, f.z, f.w};
+        float dl = 0.0f, dh = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int ql = byte_at(lo, i), qh = byte_at(hi, i);
+            int v0 = (ql & 15) | (((qh >> hsh) & 3) << 4);
+            int v1 = (ql >> 4) | (((qh >> (hsh + 4)) & 3) << 4);
+            dl += qf<32>(v0) * xl[i];
+            dh += qf<32>(v1) * xh[i];
+        }
+        acc += sc0 * dl + sc1 * dh;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) Y[(size_t)t0 * out_dim + row] = acc;
+}
+
 // Tokens per tile in the batched quantized kernels.
 #define QTOK_TILE 8
 
@@ -321,7 +463,7 @@ struct GroupPtrs {
                                              const float* __restrict__ X,                \
                                              float* __restrict__ Y, int out_dim,          \
                                              int in_dim, int n_tok) {                     \
-        qmatmul<FMT, 1>(W, X, Y, out_dim, in_dim, n_tok, blockIdx.y);                    \
+        qmatvec<FMT>(W, X, Y, out_dim, in_dim, n_tok, blockIdx.y);                       \
     }                                                                                    \
     extern "C" __global__ void matmul_##NAME(const u8* __restrict__ W,                   \
                                              const float* __restrict__ X,                \
@@ -336,7 +478,7 @@ struct GroupPtrs {
                                               float* __restrict__ Y, int out_dim,         \
                                               int in_dim, int x_stride) {                 \
         int e = blockIdx.y;                                                              \
-        qmatmul<FMT, 1>(W.p[e], X + (size_t)e * x_stride, Y + (size_t)e * out_dim,       \
+        qmatvec<FMT>(W.p[e], X + (size_t)e * x_stride, Y + (size_t)e * out_dim,          \
                         out_dim, in_dim, 1, 0);                                          \
     }
 
@@ -353,14 +495,14 @@ extern "C" __global__ void add_inplace(float* __restrict__ h, const float* __res
 }
 
 // y[t] = x[t] * w / sqrt(mean(x[t]^2) + eps) for each of the n_tok rows of
-// length n; one block of 256 threads per row.
+// length n; one block (of up to 1024 threads) per row.
 extern "C" __global__ void rms_norm_rows(const float* __restrict__ x, const float* __restrict__ w,
                                          float* __restrict__ y, int n, float eps) {
     const float* xr = x + (size_t)blockIdx.x * n;
     float* yr = y + (size_t)blockIdx.x * n;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
-    __shared__ float part[8];
+    __shared__ float part[32];
     ss = warp_sum(ss);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
     __syncthreads();
@@ -474,4 +616,237 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
         for (int t = 0; t < seq_len; ++t) acc += s[t] * inv * vd[(size_t)t * kv_dim];
         out[(size_t)h * head_dim + d] = acc;
     }
+}
+
+// ---- Gemma 4 decode --------------------------------------------------------
+
+// In place: g = gelu(g) * u (tanh approximation, as ggml's gelu).
+extern "C" __global__ void gelu_mul(float* __restrict__ g, const float* __restrict__ u, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = g[i];
+    float t = tanhf(0.7978845608f * x * (1.0f + 0.044715f * x * x));
+    g[i] = 0.5f * x * (1.0f + t) * u[i];
+}
+
+// y[t] = x[t] / sqrt(mean(x[t]^2) + eps), rms_norm_rows without a weight.
+extern "C" __global__ void rms_norm_plain(const float* __restrict__ x, float* __restrict__ y,
+                                         int n, float eps) {
+    const float* xr = x + (size_t)blockIdx.x * n;
+    float* yr = y + (size_t)blockIdx.x * n;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+    __shared__ float part[8];
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
+        v = warp_sum(v);
+        if (threadIdx.x == 0) part[0] = v;
+    }
+    __syncthreads();
+    float inv = 1.0f / sqrtf(part[0] / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * inv;
+}
+
+// The Gemma 4 decode reads the token's position from device memory (an int
+// stored in a float slot of its input), so one captured graph serves every
+// position.
+__device__ __forceinline__ int dev_pos(const float* posf) { return __float_as_int(*posf); }
+
+// NeoX-style RoPE on `n_heads` heads of `head_dim`: pairs (i, i + half) for
+// the `half` frequencies given. The angle is computed and reduced to
+// [0, 2pi) in double, as precise as the CPU's, and its sine and cosine in
+// float (double sin/cos are slow on consumer GPUs).
+extern "C" __global__ void rope_neox_freqs(float* __restrict__ x, int n_heads, int head_dim,
+                                           const double* __restrict__ freqs, int half,
+                                           const float* __restrict__ posf) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_heads * half) return;
+    int pos = dev_pos(posf);
+    int h = t / half, i = t - h * half;
+    const double two_pi = 6.283185307179586;
+    double a = (double)pos * freqs[i];
+    a -= floor(a / two_pi) * two_pi;
+    float s, c;
+    sincosf((float)a, &s, &c);
+    float* p = x + (size_t)h * head_dim;
+    float x0 = p[i], x1 = p[i + half];
+    p[i] = x0 * c - x1 * s;
+    p[i + half] = x0 * s + x1 * c;
+}
+
+// x = (x + y * w / sqrt(mean(y^2) + eps)) * s, in one block.
+extern "C" __global__ void add_norm_scale(float* __restrict__ x, const float* __restrict__ y,
+                                          const float* __restrict__ w, int n, float eps,
+                                          float s) {
+    __shared__ float red[32];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += y[i] * y[i];
+    ss = block_reduce(ss, red, false);
+    float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) x[i] = (x[i] + y[i] * inv * w[i]) * s;
+}
+
+// The token's key and value rows (kv = [k | v], kv_dim each) into row
+// `pos` of the caches, or `pos % cap` of a ring, and into `out`.
+extern "C" __global__ void kv_store_at(const float* __restrict__ kv, float* __restrict__ K,
+                                       float* __restrict__ V, float* __restrict__ out,
+                                       int kv_dim, int cap, int ring,
+                                       const float* __restrict__ posf) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * kv_dim) return;
+    int pos = dev_pos(posf);
+    size_t row = (size_t)(ring ? pos % cap : pos) * kv_dim;
+    float v = kv[i];
+    if (i < kv_dim) K[row + i] = v;
+    else V[row + i - kv_dim] = v;
+    out[i] = v;
+}
+
+// Rows of the cache one attention block reads.
+#define ATTN_CHUNK 16
+// Largest head the split attention handles.
+#define ATTN_MAX_HEAD 512
+// Warps per attention block (it is launched with 32 * ATTN_WARPS threads).
+#define ATTN_WARPS 4
+
+// Rows attended at the device position: all up to it, or a ring's filled rows.
+__device__ __forceinline__ int attn_rows(const float* posf, int cap, int ring) {
+    int pos = dev_pos(posf);
+    return ring ? min(pos + 1, cap) : pos + 1;
+}
+
+// Split attention, step 1 (blocks of 32 * ATTN_WARPS threads): block (h, c)
+// attends query head h over rows c*ATTN_CHUNK.. of the cache and writes {max score, sum of exp, unnormalized
+// output[head_dim]} to part[(h * gridDim.y + c) * (head_dim + 2)]. Blocks
+// past the filled rows do nothing.
+extern "C" __global__ void attn_split(const float* __restrict__ q, const float* __restrict__ K,
+                                      const float* __restrict__ V, float* __restrict__ part,
+                                      int n_head, int n_head_kv, int head_dim, float scale,
+                                      int cap, int ring, const float* __restrict__ posf) {
+    __shared__ float qs[ATTN_MAX_HEAD];
+    __shared__ float sc[ATTN_CHUNK];
+    __shared__ float red[32];
+    // Per-warp partial outputs, summed at the end.
+    __shared__ float acc_w[ATTN_WARPS][ATTN_MAX_HEAD];
+    const float neg_inf = __int_as_float(0xff800000);
+    int h = blockIdx.x, c = blockIdx.y;
+    int rows = attn_rows(posf, cap, ring);
+    int t0 = c * ATTN_CHUNK;
+    if (t0 >= rows) return;
+    int nt = min(ATTN_CHUNK, rows - t0);
+    int group = max(n_head / max(n_head_kv, 1), 1);
+    int kvh = min(h / group, n_head_kv - 1);
+    size_t kv_dim = (size_t)n_head_kv * head_dim;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) qs[i] = q[(size_t)h * head_dim + i];
+    __syncthreads();
+
+    // Scores: warp w takes rows w, w + ATTN_WARPS, ..., four at a time so
+    // their loads overlap.
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* kb = K + (size_t)t0 * kv_dim + (size_t)kvh * head_dim;
+    float mx = neg_inf;
+    for (int t = warp; t < nt; t += 4 * ATTN_WARPS) {
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int i = lane; i < head_dim; i += 32) {
+            float qi = qs[i];
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int tu = t + u * ATTN_WARPS;
+                if (tu < nt) d[u] += qi * kb[(size_t)tu * kv_dim + i];
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; u++) {
+            int tu = t + u * ATTN_WARPS;
+            float v = warp_allsum(d[u]) * scale;
+            if (tu < nt) {
+                if (lane == 0) sc[tu] = v;
+                mx = fmaxf(mx, v);
+            }
+        }
+    }
+    mx = block_reduce(mx, red, true);  // also makes every score visible
+    float sum = 0.0f;
+    for (int t = threadIdx.x; t < nt; t += blockDim.x) {
+        float e = expf(sc[t] - mx);
+        sc[t] = e;
+        sum += e;
+    }
+    sum = block_reduce(sum, red, false);  // and every weight
+
+    // Output: warp w sums its rows for every dimension (lane: d = lane +
+    // 32j), then the warps' sums are added.
+    const float* vb = V + (size_t)t0 * kv_dim + (size_t)kvh * head_dim;
+    float acc[ATTN_MAX_HEAD / 32];
+    #pragma unroll
+    for (int j = 0; j < ATTN_MAX_HEAD / 32; j++) acc[j] = 0.0f;
+    for (int t = warp; t < nt; t += ATTN_WARPS) {
+        float e = sc[t];
+        const float* vt = vb + (size_t)t * kv_dim;
+        #pragma unroll
+        for (int j = 0; j < ATTN_MAX_HEAD / 32; j++) {
+            int d = lane + 32 * j;
+            if (d < head_dim) acc[j] += e * vt[d];
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < ATTN_MAX_HEAD / 32; j++) {
+        int d = lane + 32 * j;
+        if (d < head_dim) acc_w[warp][d] = acc[j];
+    }
+    __syncthreads();
+    float* p = part + ((size_t)h * gridDim.y + c) * (head_dim + 2);
+    if (threadIdx.x == 0) {
+        p[0] = mx;
+        p[1] = sum;
+    }
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float v = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < ATTN_WARPS; w++) v += acc_w[w][d];
+        p[2 + d] = v;
+    }
+}
+
+// Split attention, step 2: block h merges head h's partials of the filled
+// chunks into out[h * head_dim..].
+extern "C" __global__ void attn_combine(const float* __restrict__ part, float* __restrict__ out,
+                                        int head_dim, int n_chunks, int cap, int ring,
+                                        const float* __restrict__ posf) {
+    const float neg_inf = __int_as_float(0xff800000);
+    int h = blockIdx.x;
+    int used = (attn_rows(posf, cap, ring) + ATTN_CHUNK - 1) / ATTN_CHUNK;
+    used = min(used, n_chunks);
+    const float* ph = part + (size_t)h * n_chunks * (head_dim + 2);
+    float mx = neg_inf;
+    for (int c = 0; c < used; c++) mx = fmaxf(mx, ph[(size_t)c * (head_dim + 2)]);
+    float total = 0.0f;
+    for (int c = 0; c < used; c++) {
+        const float* pc = ph + (size_t)c * (head_dim + 2);
+        total += pc[1] * expf(pc[0] - mx);
+    }
+    float inv = total > 0.0f ? 1.0f / total : 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int c = 0; c < used; c++) {
+            const float* pc = ph + (size_t)c * (head_dim + 2);
+            acc += pc[2 + d] * expf(pc[0] - mx);
+        }
+        out[(size_t)h * head_dim + d] = acc * inv;
+    }
+}
+
+// In place: y += a * x.
+extern "C" __global__ void axpy(float* __restrict__ y, const float* __restrict__ x, float a, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += a * x[i];
+}
+
+// In place: x = cap * tanh(x / cap).
+extern "C" __global__ void softcap(float* __restrict__ x, float cap, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }

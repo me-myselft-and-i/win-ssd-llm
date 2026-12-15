@@ -260,6 +260,10 @@ pub struct Gemma4<'a> {
     freqs: Vec<f64>,
     freqs_swa: Vec<f64>,
     vocab: usize,
+    /// The whole model for the GPU decode, when every layer is on the GPU.
+    gpu: Option<crate::cuda::Gemma4Weights<'a>>,
+    /// The VRAM copy of the caches the GPU decode last worked on.
+    gpu_kv: std::sync::Mutex<crate::cuda::Gemma4Kv>,
 }
 
 impl<'a> Gemma4<'a> {
@@ -304,6 +308,16 @@ impl<'a> Gemma4<'a> {
             dequantize(t.data, t.dtype, len)
         };
         let has = |name: &str| get(name).is_some();
+        // A norm weight as stored, for the GPU decode.
+        let norm_mat = |name: &str, len: usize| -> Result<crate::cuda::QMatrix<'a>> {
+            let t = t(name)?;
+            Ok(crate::cuda::QMatrix {
+                data: &t.data[..(len * 4).min(t.data.len())],
+                dtype: t.dtype,
+                rows: 1,
+                cols: len,
+            })
+        };
 
         let e = c.n_embd;
         let vocab = t("token_embd.weight")?.dims.get(1).copied().unwrap_or(0) as usize;
@@ -326,6 +340,7 @@ impl<'a> Gemma4<'a> {
         };
 
         let mut layers = Vec::with_capacity(c.n_layer);
+        let mut glayers = Vec::with_capacity(c.n_layer);
         for il in 0..c.n_layer {
             let n = |s: &str| format!("blk.{il}.{s}");
             let hd = c.head_dim_of(il);
@@ -359,9 +374,54 @@ impl<'a> Gemma4<'a> {
                 !has(&n("ffn_gate_inp.weight")),
                 "layer {il} is a mixture of experts, which is not supported yet"
             );
+            let gkv = match kv {
+                Some((k, v)) => Some([
+                    k.gpu(),
+                    v.unwrap_or(k).gpu(),
+                    norm_mat(&n("attn_k_norm.weight"), hd)?,
+                ]),
+                None => None,
+            };
+            let gple = match &layer_ple {
+                Some(p) => Some([
+                    p.inp_gate.gpu(),
+                    p.proj.gpu(),
+                    norm_mat(&n("post_norm.weight"), e)?,
+                ]),
+                None => None,
+            };
+            let (wq, wo) = (
+                mat(&n("attn_q.weight"), e, q_dim)?,
+                mat(&n("attn_output.weight"), q_dim, e)?,
+            );
+            let (gate, up, down) = (
+                mat(&n("ffn_gate.weight"), e, ff)?,
+                mat(&n("ffn_up.weight"), e, ff)?,
+                mat(&n("ffn_down.weight"), ff, e)?,
+            );
+            glayers.push(crate::cuda::Gemma4Layer {
+                attn_norm: norm_mat(&n("attn_norm.weight"), e)?,
+                q: wq.gpu(),
+                q_norm: norm_mat(&n("attn_q_norm.weight"), hd)?,
+                kv: gkv,
+                o: wo.gpu(),
+                post_attn_norm: norm_mat(&n("post_attention_norm.weight"), e)?,
+                ffn_norm: norm_mat(&n("ffn_norm.weight"), e)?,
+                gate: gate.gpu(),
+                up: up.gpu(),
+                down: down.gpu(),
+                post_ffn_norm: norm_mat(&n("post_ffw_norm.weight"), e)?,
+                ple: gple,
+                out_scale,
+                n_head: c.n_head[il],
+                n_head_kv: c.n_head_kv[il],
+                head_dim: hd,
+                swa: c.swa[il],
+                kv_source: c.kv_source(il),
+            });
             layers.push(Layer {
                 attn_norm: vec(&n("attn_norm.weight"), e)?,
-                wq: mat(&n("attn_q.weight"), e, q_dim)?,
+                wq,
                 k_norm: if kv.is_some() {
                     vec(&n("attn_k_norm.weight"), hd)?
                 } else {
@@ -369,12 +429,12 @@ impl<'a> Gemma4<'a> {
                 },
                 kv,
                 q_norm: vec(&n("attn_q_norm.weight"), hd)?,
-                wo: mat(&n("attn_output.weight"), q_dim, e)?,
+                wo,
                 post_attn_norm: vec(&n("post_attention_norm.weight"), e)?,
                 ffn_norm: vec(&n("ffn_norm.weight"), e)?,
-                gate: mat(&n("ffn_gate.weight"), e, ff)?,
-                up: mat(&n("ffn_up.weight"), e, ff)?,
-                down: mat(&n("ffn_down.weight"), ff, e)?,
+                gate,
+                up,
+                down,
                 post_ffn_norm: vec(&n("post_ffw_norm.weight"), e)?,
                 ple: layer_ple,
                 out_scale,
@@ -392,7 +452,28 @@ impl<'a> Gemma4<'a> {
         let freqs = rope_freqs(c.rope_dims, c.rope_theta, &factors);
         let freqs_swa = rope_freqs(c.rope_dims_swa, c.rope_theta_swa, &[]);
 
+        let mut gpu = None;
         if let Some(n) = plan_gpu_layers(&mut layers) {
+            if n == layers.len() {
+                gpu = Some(crate::cuda::Gemma4Weights {
+                    layers: glayers,
+                    output_norm: norm_mat("output_norm.weight", e)?,
+                    output: output.gpu(),
+                    ple: match &ple {
+                        Some((_, proj, _)) => {
+                            Some([proj.gpu(), norm_mat("per_layer_proj_norm.weight", pe)?])
+                        }
+                        None => None,
+                    },
+                    n_embd: e,
+                    n_embd_per_layer: pe,
+                    eps: c.eps,
+                    window: c.window,
+                    freqs: freqs.clone(),
+                    freqs_swa: freqs_swa.clone(),
+                    softcap: c.softcap,
+                });
+            }
             let why = if n == layers.len() {
                 "all of them"
             } else if Some(n) == crate::cuda::gpu_layer_limit() {
@@ -418,6 +499,8 @@ impl<'a> Gemma4<'a> {
             freqs,
             freqs_swa,
             vocab,
+            gpu,
+            gpu_kv: Default::default(),
             cfg,
         })
     }
@@ -433,6 +516,7 @@ impl<'a> Gemma4<'a> {
                 })
                 .collect(),
             ple: None,
+            id: State::new_id(),
         }
     }
 
@@ -453,7 +537,60 @@ impl<'a> Gemma4<'a> {
         token: u32,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
+        if let Some(logits) = self.forward_gpu(state, token, want_logits)? {
+            return Ok(logits);
+        }
         self.forward_batch(state, &[token], want_logits)
+    }
+
+    /// The token through the whole model on the GPU in one round trip
+    /// ([`crate::cuda::CudaGpu::gemma4_decode`]); `None` if it can't run
+    /// there, with `state` unchanged.
+    fn forward_gpu(
+        &self,
+        state: &mut State,
+        token: u32,
+        want_logits: bool,
+    ) -> Result<Option<Option<Vec<f32>>>> {
+        let (Some(w), Some(gpu)) = (&self.gpu, crate::cuda::CudaGpu::global()) else {
+            return Ok(None);
+        };
+        let x = self.embed(&[token])?;
+        let ple_tok = match &self.ple {
+            Some((table, _, _)) => {
+                let pe = self.cfg.n_embd_per_layer;
+                let mut row = vec![0.0f32; self.cfg.n_layer * pe];
+                self.row(table, token, &mut row)?;
+                let scale = (pe as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+                row.iter_mut().for_each(|v| *v *= scale);
+                row
+            }
+            None => Vec::new(),
+        };
+        let mut caches: Vec<(&mut Vec<f32>, &mut Vec<f32>)> = state
+            .layers
+            .iter_mut()
+            .take(self.cfg.n_layer_kv)
+            .filter_map(|ls| match ls {
+                LayerState::Attention { k, v, .. } => Some((k, v)),
+                _ => None,
+            })
+            .collect();
+        let mut kv = self.gpu_kv.lock().unwrap_or_else(|e| e.into_inner());
+        let out = gpu.gemma4_decode(
+            w,
+            &mut kv,
+            state.id,
+            &mut caches,
+            &x,
+            &ple_tok,
+            state.pos,
+            want_logits,
+        );
+        if out.is_some() {
+            state.pos += 1;
+        }
+        Ok(out)
     }
 
     /// Each token's scaled embedding (n × n_embd).
@@ -727,11 +864,13 @@ mod tests {
 
     type Tensors = HashMap<String, (Vec<u64>, Vec<u8>)>;
 
+    /// In [-0.5, 0.5), a multiple of 1/1024: the weights built from it
+    /// (around 0, 0.75 or 1) are exact in fp16, as the GPU holds them.
     fn pseudo(i: u64, seed: u64) -> f32 {
         let h = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed.wrapping_mul(0xBF58_476D_1CE4_E5B9))
             .rotate_left(17)
             .wrapping_mul(0x94D0_49BB_1331_11EB);
-        (h >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        (h >> 54) as f32 / 1024.0 - 0.5
     }
 
     /// Four layers: sliding-window, sliding-window, full, and a fourth that
@@ -836,6 +975,17 @@ mod tests {
         }
     }
 
+    /// The keys and values of a state's own-cache layers.
+    fn caches(s: &State) -> Vec<f32> {
+        s.layers
+            .iter()
+            .flat_map(|l| match l {
+                LayerState::Attention { k, v, .. } => [k.as_slice(), v.as_slice()].concat(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
     #[test]
     fn test_kv_sources_follow_the_layer_kind() {
         let c = tiny_config(3);
@@ -881,6 +1031,46 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0, f32::max);
         assert!(diff > 1e-3, "the sliding window changed nothing");
+    }
+
+    /// The GPU decode (when CUDA is available) matches the CPU token by
+    /// token, past the end of the sliding window, for the logits and the
+    /// keys and values it appends, and follows switches between states.
+    #[test]
+    fn test_gpu_decode_matches_cpu() {
+        let vocab = 16;
+        let tensors = tiny_tensors(&tiny_config(3), vocab);
+        let model = tiny_model(tiny_config(3), &tensors);
+        if model.gpu.is_none() {
+            eprintln!("skipping: no GPU decode");
+            return;
+        }
+        let mut gpu = model.new_state();
+        let mut cpu = model.new_state();
+        model.prefill(&mut gpu, &[1, 5, 9]).unwrap();
+        model.prefill(&mut cpu, &[1, 5, 9]).unwrap();
+        // Another state in between makes the GPU copy switch back and forth.
+        let mut other = model.new_state();
+        model.prefill(&mut other, &[2, 3]).unwrap();
+        for (i, t) in [2u32, 14, 7, 3, 11, 6, 0, 15].into_iter().enumerate() {
+            let g = model.forward(&mut gpu, t, true).unwrap().unwrap();
+            assert_eq!(
+                model.gpu_kv.lock().unwrap().state_id(),
+                gpu.id,
+                "ran on the GPU"
+            );
+            let c = model.forward_batch(&mut cpu, &[t], true).unwrap().unwrap();
+            assert_close(&g, &c);
+            assert_close(&caches(&gpu), &caches(&cpu));
+            if i % 3 == 1 {
+                model.forward(&mut other, t, false).unwrap();
+            }
+        }
+        // A clone is a new state: it continues like the original.
+        let mut copy = gpu.clone();
+        let a = model.forward(&mut copy, 4, true).unwrap().unwrap();
+        let b = model.forward_batch(&mut cpu, &[4], true).unwrap().unwrap();
+        assert_close(&a, &b);
     }
 
     #[test]
