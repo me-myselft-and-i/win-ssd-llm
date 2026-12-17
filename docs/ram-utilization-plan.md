@@ -41,7 +41,7 @@ ssd-llm was built to stream models that don't fit in RAM from the SSD. On a mach
 - Mistral 7B Q4_K_M with `SSD_LLM_NO_CUDA=1` uses about 4–5 GB instead of about 29 GB, decodes faster than today, and gives the same output at temperature 0 (or within float tolerance, with the reason noted).
 - Types without a quantized CPU kernel still work, falling back to decoding per row.
 
-**Result (done):** Dense layers read their weights straight from the mmap (`CpuQLayer` in `transformer.rs`; kernels moved to `src/inference/qmatmul.rs`), so `CachedLayer` is only used by MoE models, LoRA and Metal. Mistral 7B Q4_K_M, `SSD_LLM_NO_CUDA=1`: private memory 26.6 → 0.5 GB (4.5 GB working set), decode 0.9 → 5.5 tok/s, identical output at temperature 0. Llama 2 7B Q4_0 (no direct-dot kernel, rows decoded): 24.7 → 0.55 GB, 1.8 → 2.2 tok/s, identical output. Not converted yet: `perplexity` and the unused `BatchScheduler`, which still load f32 layers. A Q4_0/Q8_0 AVX2 kernel in `qdot.rs` would speed up those formats.
+**Result (done):** Dense layers read their weights straight from the mmap (`CpuQLayer` in `transformer.rs`; kernels moved to `src/inference/qmatmul.rs`), so `CachedLayer` is only used by MoE models, LoRA and Metal. Mistral 7B Q4_K_M, `SSD_LLM_NO_CUDA=1`: private memory 26.6 → 0.5 GB (4.5 GB working set), decode 0.9 → 5.5 tok/s, identical output at temperature 0. Llama 2 7B Q4_0 (no direct-dot kernel, rows decoded): 24.7 → 0.55 GB, 1.8 → 2.2 tok/s, identical output. Not converted yet: `perplexity`, which still loads f32 layers. A Q4_0/Q8_0 AVX2 kernel in `qdot.rs` would speed up those formats.
 
 ### 2. Split a model between GPU and CPU on purpose
 

@@ -1,5 +1,6 @@
 //! Async SSD → RAM streaming engine with prefetching
 
+use crate::cuda::GpuSlot;
 use crate::model::cache::CachedLayer;
 use crate::model::gguf::{GgufFile, TensorInfo};
 use crate::model::loader::MmapLoader;
@@ -13,9 +14,11 @@ use tracing::{debug, info};
 pub struct SsdStreamer {
     loader: MmapLoader,
     budget: usize,
-    /// How many of the model's first layers run on the GPU, planned on
-    /// first use.
-    gpu_layers: std::sync::OnceLock<usize>,
+    /// Which GPU each of the model's first layers runs on, planned on first
+    /// use.
+    gpu_layers: std::sync::OnceLock<Vec<usize>>,
+    /// The GPU the output head runs on, planned on first use.
+    output_gpu: std::sync::OnceLock<GpuSlot>,
 }
 
 impl SsdStreamer {
@@ -34,6 +37,7 @@ impl SsdStreamer {
             loader,
             budget,
             gpu_layers: std::sync::OnceLock::new(),
+            output_gpu: std::sync::OnceLock::new(),
         })
     }
 
@@ -88,10 +92,17 @@ impl SsdStreamer {
         }
     }
 
-    /// How many of the model's first layers run on the GPU: `plan`'s answer,
+    /// Which GPU each of the model's first layers runs on (the rest run on
+    /// the CPU): `plan`'s answer, computed on the first call and kept for the
+    /// model's lifetime.
+    pub fn gpu_layers(&self, plan: impl FnOnce() -> Vec<usize>) -> &[usize] {
+        self.gpu_layers.get_or_init(plan)
+    }
+
+    /// The GPU the output head runs on (`None`: the CPU): `plan`'s answer,
     /// computed on the first call and kept for the model's lifetime.
-    pub fn gpu_layers(&self, plan: impl FnOnce() -> usize) -> usize {
-        *self.gpu_layers.get_or_init(plan)
+    pub fn output_gpu(&self, plan: impl FnOnce() -> GpuSlot) -> GpuSlot {
+        *self.output_gpu.get_or_init(plan)
     }
 
     /// Memory budget in bytes (the `--memory-budget` setting).

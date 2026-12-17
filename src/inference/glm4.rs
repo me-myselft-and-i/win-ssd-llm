@@ -20,10 +20,11 @@
 //! The model shares the Qwen3-Next path's state, sessions and server
 //! support; see [`crate::inference::qwen3next::Model`].
 
+use crate::cuda::GpuSlot;
 use crate::inference::experts::{plan_hot_experts, Dense, Ffn, Moe, MoeSizes, Routing};
 use crate::inference::qmatmul::QMat;
 use crate::inference::qwen3next::{
-    gpu_for, gpu_prefix, print_gpu_split, project, rms_norm, softmax, LayerState, State,
+    gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax, LayerState, State,
     PREFILL_CHUNK,
 };
 use crate::inference::weights::Weights;
@@ -204,8 +205,8 @@ struct Layer<'a> {
     ffn: Ffn<'a>,
     /// The norm on the feed-forward output (GLM-4).
     ffn_out_norm: Option<Vec<f32>>,
-    /// Whether its attention projections run on the GPU (see [`gpu_prefix`]).
-    gpu: bool,
+    /// The GPU its attention projections run on (see [`gpu_prefix`]).
+    gpu: GpuSlot,
 }
 
 impl<'a> Layer<'a> {
@@ -221,6 +222,8 @@ pub struct Glm4<'a> {
     pub cfg: Config,
     embd: QMat<'a>,
     output: QMat<'a>,
+    /// The GPU the output head runs on.
+    output_gpu: GpuSlot,
     output_norm: Vec<f32>,
     layers: Vec<Layer<'a>>,
     /// RoPE frequency of each rotated pair.
@@ -320,7 +323,7 @@ impl<'a> Glm4<'a> {
                         gate,
                         up,
                         down: mat(&n("ffn_down.weight"), ff, e)?,
-                        gpu: false,
+                        gpu: None,
                     })
                 }
             };
@@ -353,21 +356,23 @@ impl<'a> Glm4<'a> {
                 ffn_norm,
                 ffn,
                 ffn_out_norm,
-                gpu: false,
+                gpu: None,
             });
         }
 
-        if let Some(n) = gpu_prefix(layers.iter().map(Layer::gpu_matrices)) {
-            for l in &mut layers[..n] {
-                l.gpu = true;
-                l.ffn.set_gpu(true);
+        let mut output_gpu = None;
+        let sizes = layers
+            .iter()
+            .map(|l| (l.gpu_matrices(), l.ffn.expert_bytes()));
+        if let Some(placed) = gpu_prefix(sizes) {
+            for (l, &gpu) in layers.iter_mut().zip(&placed) {
+                l.gpu = Some(gpu);
+                l.ffn.set_gpu(Some(gpu));
             }
-            print_gpu_split(n, layers.len());
+            print_gpu_split(&placed, layers.len());
             // The output head is used for every token: it goes before the
             // experts, which get the rest.
-            if let Some(gpu) = gpu_for(&[output]) {
-                gpu.ensure_resident(&[output.gpu()]);
-            }
+            output_gpu = place_output(output);
             if let Some((cap, bytes)) = plan_hot_experts(layers.iter_mut().map(|l| &mut l.ffn)) {
                 println!(
                     "Hot experts: up to {cap} per layer kept in VRAM ({:.1} GB)",
@@ -379,6 +384,7 @@ impl<'a> Glm4<'a> {
         Ok(Self {
             embd,
             output,
+            output_gpu,
             output_norm: vec("output_norm.weight", e)?,
             layers,
             freqs: rope_freqs(c.rope_dims, c.rope_theta),
@@ -450,7 +456,9 @@ impl<'a> Glm4<'a> {
         }
         let mut h = x[(n - 1) * e..].to_vec();
         rms_norm(&mut h, &self.output_norm, c.eps);
-        Ok(Some(project(true, &[self.output], &h, 1)?.remove(0)))
+        Ok(Some(
+            project(self.output_gpu, &[self.output], &h, 1)?.remove(0),
+        ))
     }
 
     /// Attention of layer `il` for `n` tokens at positions `pos..` (inputs

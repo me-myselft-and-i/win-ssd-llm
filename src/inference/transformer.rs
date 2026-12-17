@@ -1,5 +1,6 @@
 //! Transformer forward pass — layer-by-layer streaming inference with KV cache
 
+use crate::cuda::placement::{place_layers, runs};
 use crate::cuda::{DecodeLayer, DecodeShape, QMatrix};
 use crate::inference::attention::multi_head_attention_fused_rope;
 use crate::inference::feed_forward::{feed_forward, feed_forward_gpu};
@@ -148,6 +149,7 @@ pub fn batch_prefill(
 /// Batch prefill with optional LoRA adapter support.
 ///
 /// v1.35: Uses fused Metal GPU kernels for attention (QKV+RoPE) and FFN (SwiGLU).
+#[allow(clippy::too_many_arguments)]
 pub fn batch_prefill_lora(
     gguf: &GgufFile,
     streamer: &SsdStreamer,
@@ -156,8 +158,116 @@ pub fn batch_prefill_lora(
     token_embeddings: &[Vec<f32>],
     start_position: usize,
     prefetcher: &Prefetcher,
-    mut lora: Option<&mut LoraManager>,
+    lora: Option<&mut LoraManager>,
 ) -> Result<Vec<f32>> {
+    let n_embd = gguf.n_embd() as usize;
+    let mut hidden = batch_forward_lora(
+        gguf,
+        streamer,
+        layer_cache,
+        kv_cache,
+        token_embeddings.to_vec(),
+        0,
+        start_position,
+        prefetcher,
+        lora,
+    )?;
+    // The last token's hidden state is what generation needs.
+    Ok(hidden.pop().unwrap_or_else(|| vec![0.0f32; n_embd]))
+}
+
+/// Run several consecutive tokens through all layers in one batch and
+/// return every token's final hidden state (for checking several draft
+/// tokens at once in speculative decoding). Up to [`GPU_BATCH_MAX`] tokens go
+/// through each GPU's layers in one call, as a decoded token does; the
+/// layers after those run as [`batch_prefill`] runs them.
+pub fn batch_forward(
+    gguf: &GgufFile,
+    streamer: &SsdStreamer,
+    layer_cache: &mut LayerCache,
+    kv_cache: &mut KvCache,
+    token_embeddings: &[Vec<f32>],
+    start_position: usize,
+    prefetcher: &Prefetcher,
+) -> Result<Vec<Vec<f32>>> {
+    let n_tok = token_embeddings.len();
+    let n_embd = gguf.n_embd() as usize;
+    let n_head = gguf.n_head() as usize;
+    let n_head_kv = gguf.n_head_kv() as usize;
+    let head_dim = n_embd / n_head.max(1);
+    let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+    let try_quant_layers = MetalGpu::shared().is_none() && detect_moe_config(gguf).is_none();
+    let on_gpu = if try_quant_layers && (1..=GPU_BATCH_MAX).contains(&n_tok) {
+        gpu_split(gguf, streamer, n_embd, q_dim, kv_dim)
+    } else {
+        &[]
+    };
+    let mut first_layer = 0;
+    let mut flat: Vec<f32> = token_embeddings.concat();
+    if !on_gpu.is_empty() && flat.len() == n_tok * n_embd {
+        let n_gpu = on_gpu.len() as u32;
+        if let Some(layers) = decode_layers(gguf, streamer, n_gpu, n_embd, q_dim, kv_dim) {
+            let shape = DecodeShape {
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_theta: gguf.rope_freq_base(),
+                eps: RMS_NORM_EPS,
+            };
+            for (gpu, range) in runs(on_gpu) {
+                let (first, end) = (range.start, range.end);
+                // If one declines, the batched path takes over at its layers.
+                if !crate::cuda::CudaGpu::all()[gpu].decode_tokens(
+                    &layers[range],
+                    &shape,
+                    first,
+                    kv_cache,
+                    &mut flat,
+                    n_tok,
+                    start_position,
+                ) {
+                    break;
+                }
+                first_layer = end as u32;
+            }
+        }
+    }
+    let hidden = if first_layer == 0 {
+        token_embeddings.to_vec()
+    } else {
+        flat.chunks(n_embd).map(<[f32]>::to_vec).collect()
+    };
+    batch_forward_lora(
+        gguf,
+        streamer,
+        layer_cache,
+        kv_cache,
+        hidden,
+        first_layer,
+        start_position,
+        prefetcher,
+        None,
+    )
+}
+
+/// The most tokens [`batch_forward`] sends through the GPU layers in one
+/// call; more take the prefill path.
+const GPU_BATCH_MAX: usize = 16;
+
+#[allow(clippy::too_many_arguments)]
+/// Run `hidden`, the tokens' states before layer `first_layer`, through that
+/// layer and the ones after it.
+fn batch_forward_lora(
+    gguf: &GgufFile,
+    streamer: &SsdStreamer,
+    layer_cache: &mut LayerCache,
+    kv_cache: &mut KvCache,
+    hidden: Vec<Vec<f32>>,
+    first_layer: u32,
+    start_position: usize,
+    prefetcher: &Prefetcher,
+    mut lora: Option<&mut LoraManager>,
+) -> Result<Vec<Vec<f32>>> {
     let n_layers = gguf.n_layers();
     let n_embd = gguf.n_embd() as usize;
     let n_head = gguf.n_head() as usize;
@@ -165,10 +275,10 @@ pub fn batch_prefill_lora(
     let head_dim = n_embd / n_head;
     let moe_config = detect_moe_config(gguf);
     let rope_theta = gguf.rope_freq_base();
-    let n_tokens = token_embeddings.len();
+    let n_tokens = hidden.len();
 
-    if n_tokens == 0 {
-        return Ok(vec![0.0f32; n_embd]);
+    if n_tokens == 0 || first_layer >= n_layers {
+        return Ok(hidden);
     }
 
     // Initialize Metal compute once for the entire prefill
@@ -177,29 +287,29 @@ pub fn batch_prefill_lora(
     let metal_gpu = MetalGpu::shared();
 
     // Initialize hidden states from embeddings
-    let mut hidden_states: Vec<Vec<f32>> = token_embeddings.to_vec();
+    let mut hidden_states = hidden;
     let prefill_start = std::time::Instant::now();
     let mut load_time = std::time::Duration::ZERO;
     let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
     // LoRA edits the decoded f32 weights, so it needs the f32 path; so does
     // Metal, whose kernels take f32.
     let try_quant_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
-    let n_gpu = if try_quant_layers {
+    let on_gpu = if try_quant_layers {
         gpu_split(gguf, streamer, n_embd, q_dim, kv_dim)
     } else {
-        0
+        &[]
     };
 
-    for layer_idx in 0..n_layers {
+    for layer_idx in first_layer..n_layers {
         // Issue prefetch for next layer(s)
         prefetcher.on_layer_start(layer_idx, n_layers, streamer, gguf, layer_cache);
 
         // The layers planned for the GPU run there from their quantized
         // weights in VRAM, never decoded to f32.
         if try_quant_layers {
-            if let Some(gl) = (layer_idx < n_gpu)
-                .then(|| gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim))
-                .flatten()
+            if let Some(gl) = on_gpu
+                .get(layer_idx as usize)
+                .and_then(|&gpu| gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim, gpu))
             {
                 layer_batched(
                     &gl,
@@ -360,8 +470,7 @@ pub fn batch_prefill_lora(
         (prefill_start.elapsed() - load_time).as_secs_f64() * 1e3
     );
 
-    // Return the last token's hidden state (needed for generation)
-    Ok(hidden_states.pop().unwrap_or_else(|| vec![0.0f32; n_embd]))
+    Ok(hidden_states)
 }
 
 /// Where a layer's projection weights come from, for [`layer_batched`].
@@ -610,7 +719,7 @@ fn layer_mats<'a>(
 
 /// Layer `layer_idx` as a [`GpuLayer`], if it is a dense Llama-style layer
 /// and all seven of its projection matrices are (or can now be made)
-/// resident in VRAM. `None` → run it on the CPU.
+/// resident on GPU number `gpu`. `None` → run it on the CPU.
 fn gpu_layer<'a>(
     gguf: &GgufFile,
     streamer: &'a SsdStreamer,
@@ -618,8 +727,9 @@ fn gpu_layer<'a>(
     n_embd: usize,
     q_dim: usize,
     kv_dim: usize,
+    gpu: usize,
 ) -> Option<GpuLayer<'a>> {
-    let cuda = crate::cuda::CudaGpu::global()?;
+    let cuda = crate::cuda::CudaGpu::all().get(gpu)?;
     let m = layer_mats(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim)?;
     let all = m.all().map(QMat::gpu);
     if !cuda.ensure_resident(&all) {
@@ -694,29 +804,32 @@ fn cpu_q_layer<'a>(
     Some(CpuQLayer(m))
 }
 
-/// How many of the model's first layers run on the GPU; the rest run on
+/// Which GPU each of the model's first layers runs on; the rest run on
 /// the CPU from their quantized weights. Planned once per model: layers are
-/// made resident in VRAM in order until one doesn't fit or the
-/// `--gpu-layers` limit is reached, so the GPU holds whole layers and the
-/// layers it can't hold never compete with them for space.
-fn gpu_split(
+/// made resident in VRAM in order, filling one GPU after another, until one
+/// fits nowhere or the `--gpu-layers` limit is reached, so the GPUs hold
+/// whole layers and the layers they can't hold never compete with them for
+/// space.
+fn gpu_split<'s>(
     gguf: &GgufFile,
-    streamer: &SsdStreamer,
+    streamer: &'s SsdStreamer,
     n_embd: usize,
     q_dim: usize,
     kv_dim: usize,
-) -> u32 {
+) -> &'s [usize] {
     let n_layers = gguf.n_layers();
     streamer.gpu_layers(|| {
-        if crate::cuda::CudaGpu::global().is_none() {
-            return 0;
+        let gpus = crate::cuda::CudaGpu::all();
+        if gpus.is_empty() {
+            return Vec::new();
         }
         let limit =
             crate::cuda::gpu_layer_limit().map_or(n_layers, |l| l.min(n_layers as usize) as u32);
-        let mut n = 0;
-        while n < limit && gpu_layer(gguf, streamer, n, n_embd, q_dim, kv_dim).is_some() {
-            n += 1;
-        }
+        let fits = |gpu: usize, layer: usize| {
+            gpu_layer(gguf, streamer, layer as u32, n_embd, q_dim, kv_dim, gpu).is_some()
+        };
+        let placed = place_layers(limit as usize, gpus.len(), |_| 0, fits);
+        let n = placed.len() as u32;
         let why = if n == n_layers {
             "all of them"
         } else if n == limit {
@@ -728,8 +841,14 @@ fn gpu_split(
             "GPU/CPU split: layers 0..{n} on the GPU ({why}), {} on the CPU",
             n_layers - n
         );
-        n as usize
-    }) as u32
+        let used = runs(&placed);
+        if used.len() > 1 {
+            for (gpu, layers) in used {
+                info!("  layers {layers:?} on GPU {gpu} ({})", gpus[gpu].name());
+            }
+        }
+        placed
+    })
 }
 
 /// The first `n` layers as [`DecodeLayer`]s, for decoding a token through
@@ -1009,19 +1128,18 @@ fn forward_pass(
     // Metal, whose kernels take f32.
     let try_quant_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
 
-    // The layers planned for the GPU: the token runs through all of them
-    // there in one round trip, then through the rest on the CPU.
-    let n_gpu = if try_quant_layers {
+    // The layers planned for the GPUs: the token runs through all of one
+    // GPU's layers in one round trip, then through the next one's, then
+    // through the rest on the CPU.
+    let on_gpu = if try_quant_layers {
         gpu_split(gguf, streamer, n_embd, q_dim, kv_dim)
     } else {
-        0
+        &[]
     };
     let mut first_layer = 0;
-    if n_gpu > 0 {
-        if let (Some(cuda), Some(layers)) = (
-            crate::cuda::CudaGpu::global(),
-            decode_layers(gguf, streamer, n_gpu, n_embd, q_dim, kv_dim),
-        ) {
+    if !on_gpu.is_empty() {
+        let n_gpu = on_gpu.len() as u32;
+        if let Some(layers) = decode_layers(gguf, streamer, n_gpu, n_embd, q_dim, kv_dim) {
             let shape = DecodeShape {
                 n_head,
                 n_head_kv,
@@ -1029,8 +1147,20 @@ fn forward_pass(
                 rope_theta,
                 eps: RMS_NORM_EPS,
             };
-            if cuda.decode_token(&layers, &shape, kv_cache, hidden_state, position) {
-                first_layer = n_gpu;
+            for (gpu, range) in runs(on_gpu) {
+                let (first, end) = (range.start, range.end);
+                // If one declines, the loop below takes over at its layers.
+                if !crate::cuda::CudaGpu::all()[gpu].decode_token(
+                    &layers[range],
+                    &shape,
+                    first,
+                    kv_cache,
+                    hidden_state,
+                    position,
+                ) {
+                    break;
+                }
+                first_layer = end as u32;
             }
         }
     }
@@ -1042,9 +1172,9 @@ fn forward_pass(
         // The layers planned for the GPU run there (one at a time if the
         // whole-token decode above declined), never decoded to f32.
         if try_quant_layers {
-            if let Some(gl) = (layer_idx < n_gpu)
-                .then(|| gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim))
-                .flatten()
+            if let Some(gl) = on_gpu
+                .get(layer_idx as usize)
+                .and_then(|&gpu| gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim, gpu))
             {
                 layer_batched(
                     &gl,
@@ -1893,6 +2023,19 @@ mod tests {
     /// The GPU path (quantized weights in VRAM, fused output+FFN call) and
     /// the f32 path give the same layer output for the same weights, for
     /// single tokens (decode) and a batch (prefill).
+    /// Tolerance of GPU results against the f32 CPU path in
+    /// `test_gpu_decode_token_matches_cpu_layers`, as the size of the
+    /// difference over the size of the vector. The GPU rounds the inputs of
+    /// its quantized matrices to int8 (about 0.5% of the scale per
+    /// projection with these random weights), and the errors compound
+    /// through three layers and the cache rows earlier tokens wrote: 1.2%
+    /// typically, 2.8% for one vector in ten, 13.5% at most, where these
+    /// weights' huge activations make the attention very peaked. A wrong
+    /// position or mask is off by about the whole size, and single tokens
+    /// and batches are also checked against each other exactly.
+    #[cfg(feature = "cuda")]
+    const GPU_TOL: f32 = 0.3;
+
     #[cfg(feature = "cuda")]
     #[test]
     fn test_gpu_layer_matches_f32_layer() {
@@ -2004,9 +2147,10 @@ mod tests {
         });
         for (t, (g, w)) in got.iter().zip(&want).enumerate() {
             let scale = w.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            // The GPU multiplies with int8 inputs.
             for (a, b) in g.iter().zip(w) {
                 assert!(
-                    (a - b).abs() <= 1e-4 * scale,
+                    (a - b).abs() <= 2e-2 * scale,
                     "token {t}: gpu {a} vs cpu {b}"
                 );
             }
@@ -2140,15 +2284,15 @@ mod tests {
             rope_theta: TEST_ROPE_THETA,
             eps: RMS_NORM_EPS,
         };
+        // The GPU multiplies with int8 inputs, and the cache rows it wrote
+        // stay for the tokens after them. Whole vectors: single elements can
+        // move far once errors compound through the layers.
         let close = |what: &str, got: &[f32], want: &[f32]| {
             assert_eq!(got.len(), want.len(), "{what}");
-            let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
-            for (i, (a, b)) in got.iter().zip(want).enumerate() {
-                assert!(
-                    (a - b).abs() <= 2e-4 * scale,
-                    "{what} [{i}]: gpu {a} vs cpu {b}"
-                );
-            }
+            let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
+            let diff = norm(&mut got.iter().zip(want).map(|(a, b)| a - b));
+            let size = norm(&mut want.iter().copied()).max(1e-6);
+            assert!(diff <= GPU_TOL * size, "{what}: off by {:.3}", diff / size);
         };
         // A long prompt, to grow the VRAM copy past its first size, and a
         // short one, where one stale cached row changes the output a lot.
@@ -2166,7 +2310,7 @@ mod tests {
                 let x = data(n_embd, seed);
                 let mut got = x.clone();
                 assert!(
-                    cuda.decode_token(&layers, &shape, gpu_kv, &mut got, pos),
+                    cuda.decode_token(&layers, &shape, 0, gpu_kv, &mut got, pos),
                     "{what}: decode_token declined"
                 );
                 let mut want = vec![x];
@@ -2226,7 +2370,9 @@ mod tests {
 
         // A GPU/CPU split: the first two layers in one GPU call, the last on
         // the CPU, must match all three on the CPU. The GPU appends K/V only
-        // for its own layers.
+        // for its own layers. Then the last layer moves to the last GPU (the
+        // same one, unless several are in use).
+        let last_gpu = crate::cuda::CudaGpu::all().last().unwrap();
         let new_cache = || KvCache::new(n_layers, n_head_kv, head_dim, 4096);
         let (mut split_kv, mut cpu_kv) = (new_cache(), new_cache());
         let prompt: Vec<Vec<f32>> = (0..20).map(|t| data(n_embd, 8000 + t)).collect();
@@ -2234,13 +2380,13 @@ mod tests {
             let mut h = prompt.clone();
             cpu_step(kv, &mut h, 0);
         }
-        for t in 0..4 {
+        for t in 0..8 {
             let what = format!("split decode {t}");
             let pos = cpu_kv.seq_len();
             let x = data(n_embd, 9000 + t);
             let mut got = vec![x.clone()];
             assert!(
-                cuda.decode_token(&layers[..2], &shape, &mut split_kv, &mut got[0], pos),
+                cuda.decode_token(&layers[..2], &shape, 0, &mut split_kv, &mut got[0], pos),
                 "{what}: decode_token declined"
             );
             assert_eq!(
@@ -2248,7 +2394,14 @@ mod tests {
                 pos,
                 "{what}: CPU layer untouched"
             );
-            cpu_layer(2, &mut split_kv, &mut got, pos);
+            if t < 4 {
+                cpu_layer(2, &mut split_kv, &mut got, pos);
+            } else {
+                assert!(
+                    last_gpu.decode_token(&layers[2..], &shape, 2, &mut split_kv, &mut got[0], pos),
+                    "{what}: second decode_token declined"
+                );
+            }
             let mut want = vec![x];
             cpu_step(&mut cpu_kv, &mut want, pos);
             close(&what, &got[0], &want[0]);
@@ -2258,6 +2411,128 @@ mod tests {
                 close(&format!("{what}: layer {l} K"), &g.keys[pos], &c.keys[pos]);
             }
         }
+
+        // Several tokens in one call must match them one at a time on the
+        // CPU: from a fresh cache, across the VRAM copy's growth at 256 rows,
+        // after a rollback (as speculative decoding rejects drafts), and on a
+        // GPU/CPU split.
+        let tokens = |seed: u32, n: u32| -> Vec<Vec<f32>> {
+            (0..n).map(|t| data(n_embd, seed + t)).collect()
+        };
+        let check_batch = |gpu_kv: &KvCache,
+                           cpu_kv: &KvCache,
+                           got: &[f32],
+                           want: &[Vec<f32>],
+                           pos: usize,
+                           what: &str| {
+            for (t, w) in want.iter().enumerate() {
+                close(
+                    &format!("{what}: token {t}"),
+                    &got[t * n_embd..(t + 1) * n_embd],
+                    w,
+                );
+            }
+            for l in 0..n_layers {
+                let (g, c) = (gpu_kv.layer(l), cpu_kv.layer(l));
+                assert_eq!(g.seq_len(), c.seq_len(), "{what}: layer {l} length");
+                for p in pos..c.seq_len() {
+                    close(&format!("{what}: layer {l} K {p}"), &g.keys[p], &c.keys[p]);
+                    close(
+                        &format!("{what}: layer {l} V {p}"),
+                        &g.values[p],
+                        &c.values[p],
+                    );
+                }
+            }
+        };
+        let (mut gpu_kv, mut cpu_kv) = (new_cache(), new_cache());
+        for kv in [&mut gpu_kv, &mut cpu_kv] {
+            let mut h = tokens(10_000, 245);
+            cpu_step(kv, &mut h, 0);
+        }
+        // 245 + 6 + 1 + 2 kept of 6, then 16 crosses 256.
+        for (round, n) in [6u32, 1, 6, 16, 6, 3].into_iter().enumerate() {
+            let what = format!("batch {round} of {n}");
+            let pos = cpu_kv.seq_len();
+            let xs = tokens(11_000 + 1000 * round as u32, n);
+            let mut got: Vec<f32> = xs.concat();
+            assert!(
+                cuda.decode_tokens(&layers, &shape, 0, &mut gpu_kv, &mut got, n as usize, pos),
+                "{what}: decode_tokens declined"
+            );
+            let mut want = Vec::new();
+            for (t, x) in xs.into_iter().enumerate() {
+                let mut h = vec![x];
+                cpu_step(&mut cpu_kv, &mut h, pos + t);
+                want.push(h.remove(0));
+            }
+            check_batch(&gpu_kv, &cpu_kv, &got, &want, pos, &what);
+            if round == 2 {
+                // Keep two of the six, as when two drafts were accepted.
+                gpu_kv.rollback(pos + 2);
+                cpu_kv.rollback(pos + 2);
+            }
+        }
+        let (mut split_kv, mut cpu_kv) = (new_cache(), new_cache());
+        for kv in [&mut split_kv, &mut cpu_kv] {
+            let mut h = tokens(20_000, 7);
+            cpu_step(kv, &mut h, 0);
+        }
+        let pos = cpu_kv.seq_len();
+        let xs = tokens(21_000, 5);
+        let mut got: Vec<f32> = xs.concat();
+        assert!(
+            cuda.decode_tokens(&layers[..2], &shape, 0, &mut split_kv, &mut got, 5, pos),
+            "split batch: decode_tokens declined"
+        );
+        let mut got: Vec<Vec<f32>> = got.chunks(n_embd).map(<[f32]>::to_vec).collect();
+        cpu_layer(2, &mut split_kv, &mut got, pos);
+        let mut want = xs;
+        cpu_step(&mut cpu_kv, &mut want, pos);
+        check_batch(&split_kv, &cpu_kv, &got.concat(), &want, pos, "split batch");
+        // Single tokens and batches agree exactly: six tokens in one call,
+        // in three calls of two and in six of decode_token give the same
+        // outputs and cache rows. Every token gets the same arithmetic
+        // either way, so this checks the positions, masks and cache rows of
+        // a batch exactly, which the comparison with the CPU above can only
+        // do to GPU_TOL; and speculative decoding, which checks drafts in
+        // batches, picks the tokens plain decoding would.
+        let (mut one_kv, mut three_kv, mut six_kv) = (new_cache(), new_cache(), new_cache());
+        for kv in [&mut one_kv, &mut three_kv, &mut six_kv] {
+            let mut h = tokens(30_000, 30);
+            cpu_step(kv, &mut h, 0);
+        }
+        let xs = tokens(31_000, 6).concat();
+        let mut one = xs.clone();
+        assert!(cuda.decode_tokens(&layers, &shape, 0, &mut one_kv, &mut one, 6, 30));
+        let mut three = Vec::new();
+        for (i, pair) in xs.chunks(2 * n_embd).enumerate() {
+            let mut h = pair.to_vec();
+            assert!(cuda.decode_tokens(&layers, &shape, 0, &mut three_kv, &mut h, 2, 30 + 2 * i));
+            three.extend(h);
+        }
+        let mut six = Vec::new();
+        for (i, x) in xs.chunks(n_embd).enumerate() {
+            let mut h = x.to_vec();
+            assert!(cuda.decode_token(&layers, &shape, 0, &mut six_kv, &mut h, 30 + i));
+            six.extend(h);
+        }
+        assert_eq!(one, three, "one call of six vs three of two");
+        assert_eq!(one, six, "one call of six vs six single tokens");
+        for l in 0..n_layers {
+            let (a, b, c) = (one_kv.layer(l), three_kv.layer(l), six_kv.layer(l));
+            assert_eq!(a.keys, b.keys, "layer {l} K");
+            assert_eq!(a.values, b.values, "layer {l} V");
+            assert_eq!(a.keys, c.keys, "layer {l} K, single tokens");
+            assert_eq!(a.values, c.values, "layer {l} V, single tokens");
+        }
+
+        let mut too_long = vec![0.0; 2 * n_embd];
+        let mut full = KvCache::new(n_layers, n_head_kv, head_dim, 1);
+        assert!(
+            !cuda.decode_tokens(&layers, &shape, 0, &mut full, &mut too_long, 2, 0),
+            "more tokens than the cache holds"
+        );
     }
 
     /// The CPU path that reads quantized weights straight from the file and
