@@ -28,7 +28,6 @@ pub struct ModelConfig {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
-    pub max_batch: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -72,14 +71,13 @@ impl Default for Config {
             server: ServerConfig {
                 host: "127.0.0.1".to_string(),
                 port: 11434,
-                max_batch: 4,
             },
             inference: InferenceConfig {
                 temperature: 0.7,
                 top_k: 40,
                 top_p: 0.9,
                 max_tokens: 128,
-                draft_ahead: 5,
+                draft_ahead: 3,
                 adaptive_draft: false,
                 prompt_cache: false,
                 tensor_parallel: 0,
@@ -149,9 +147,6 @@ impl Config {
                 "server.host" => config.server.host = value.clone(),
                 "server.port" => {
                     config.server.port = value.parse().unwrap_or(config.server.port);
-                }
-                "server.max_batch" => {
-                    config.server.max_batch = value.parse().unwrap_or(config.server.max_batch);
                 }
                 "inference.temperature" => {
                     config.inference.temperature =
@@ -242,14 +237,13 @@ memory_budget = "8G"
 [server]
 host = "127.0.0.1"
 port = 11434
-max_batch = 4
 
 [inference]
 temperature = 0.7
 top_k = 40
 top_p = 0.9
 max_tokens = 128
-draft_ahead = 5
+draft_ahead = 3
 adaptive_draft = false
 prompt_cache = false
 tensor_parallel = 0
@@ -512,9 +506,6 @@ impl Config {
         // Server validation
         if self.server.port == 0 {
             errors.push("server.port must be > 0".to_string());
-        }
-        if self.server.max_batch == 0 {
-            errors.push("server.max_batch must be > 0".to_string());
         }
         if self.server.host.is_empty() {
             errors.push("server.host must not be empty".to_string());

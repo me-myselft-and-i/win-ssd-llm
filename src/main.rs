@@ -75,7 +75,7 @@ enum Commands {
         draft_model: Option<PathBuf>,
 
         /// Number of tokens to draft per speculation step
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 3)]
         draft_ahead: usize,
 
         /// Enable adaptive draft length (adjusts K based on acceptance rate)
@@ -169,7 +169,7 @@ enum Commands {
         draft_model: Option<PathBuf>,
 
         /// Number of tokens to draft per speculation step
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 3)]
         draft_ahead: usize,
 
         /// Enable adaptive draft length
@@ -179,10 +179,6 @@ enum Commands {
         /// Enable prompt prefix caching
         #[arg(long, default_value_t = false)]
         prompt_cache: bool,
-
-        /// Maximum concurrent requests for continuous batching (0 = sequential)
-        #[arg(long, default_value_t = 4)]
-        max_batch: usize,
 
         /// Number of tensor parallel shards (0 = auto-detect)
         #[arg(long, default_value_t = 0)]
@@ -495,8 +491,10 @@ fn main() -> Result<()> {
         } else {
             println!("✓ Metal GPU available (CPU SIMD fallback)");
         }
-    } else if let Some(cuda) = cuda::CudaGpu::global() {
-        println!("✓ CUDA GPU acceleration active: {}", cuda.description());
+    } else if !cuda::CudaGpu::all().is_empty() {
+        for gpu in cuda::CudaGpu::all() {
+            println!("✓ CUDA GPU acceleration active: {}", gpu.description());
+        }
     } else if cfg!(target_os = "macos") {
         println!("⚠ Metal not available, using CPU only");
     } else {
@@ -836,7 +834,6 @@ fn main() -> Result<()> {
             draft_ahead,
             adaptive_draft,
             prompt_cache,
-            max_batch,
             tensor_parallel,
             sliding_window: _,
             sink_tokens: _,
@@ -909,7 +906,6 @@ fn main() -> Result<()> {
                 draft_ahead,
                 adaptive_draft,
                 prompt_cache,
-                max_batch,
                 tensor_parallel: tp_shards,
                 paged_kv,
                 paged_kv_blocks,

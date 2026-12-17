@@ -107,9 +107,10 @@ impl LayerKvCache {
 pub struct KvCache {
     layers: Vec<LayerKvCache>,
     max_seq_len: usize,
-    /// A copy in VRAM for decoding on the GPU; the layers above stay the
-    /// authoritative copy. Boxed: most caches never use it.
-    gpu: Box<crate::cuda::GpuKv>,
+    /// For decoding on GPUs: each one's copy in VRAM of the layers it runs,
+    /// by [`crate::cuda::CudaGpu::index`]. The layers above stay the
+    /// authoritative copy. Empty until used.
+    gpu: Vec<crate::cuda::GpuKv>,
 }
 
 impl KvCache {
@@ -124,13 +125,16 @@ impl KvCache {
         Self {
             layers,
             max_seq_len,
-            gpu: Default::default(),
+            gpu: Vec::new(),
         }
     }
 
-    /// The layers and the GPU copy, borrowed together.
-    pub fn parts_mut(&mut self) -> (&mut [LayerKvCache], &mut crate::cuda::GpuKv) {
-        (&mut self.layers, &mut self.gpu)
+    /// The layers and GPU number `gpu`'s copy, borrowed together.
+    pub fn parts_mut(&mut self, gpu: usize) -> (&mut [LayerKvCache], &mut crate::cuda::GpuKv) {
+        if self.gpu.len() <= gpu {
+            self.gpu.resize_with(gpu + 1, Default::default);
+        }
+        (&mut self.layers, &mut self.gpu[gpu])
     }
 
     /// The most positions this cache holds.
