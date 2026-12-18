@@ -13,6 +13,27 @@ Where the work stands and how to pick it up again. Delete this file before the b
   - `cargo test --release`: 548 passed.
   - No "skipping" lines in the CUDA test output. A failed GPU self-test makes every CUDA test skip silently, so always grep for that.
 
+## CUDA graph for the Llama decode (branch `feat/llama-cuda-graph`)
+
+Done 2026-12-17 evening while the user was away, on a branch made from `feat/multi-gpu` at `be8f054`, committed there as `perf: run the Llama-family GPU decode as a CUDA graph`. Not pushed. Changes are in `src/cuda/backend.rs`, `src/cuda/kernels.cu`, `src/inference/transformer.rs` (test) and `CHANGELOG.md` (the first Performance entry describes it).
+
+- `decode_dev` now uploads the tokens and `[position, cached rows]` into buffers kept in `GpuKv` (`DecodeWork`). `decode_encode` queues the kernels, which read the position from device memory. The first call for each token count captures a graph (`GpuKv::graphs`), and later calls replay it. The graph is captured again when `cache.evictions()` changes or `ensure_kv` reallocates (which resets `GpuKv`).
+- Kernels: `rope_pairs` and `attn_decode` gained an optional `const int*` added to pos/seq_len, and the new `kv_append` replaces the 4 `memcpy_dtod` per layer. `ffn_dev_q` was split, so `ffn_dev_in` works in caller buffers.
+- Results, all with the text identical to the build without graphs:
+
+  | Model | Before | After |
+  |---|---|---|
+  | TinyLlama Q4_K_M | 160 tok/s | 234 tok/s |
+  | TinyLlama Q8_0 | 143 tok/s | 186 tok/s |
+  | Mistral 7B | | +7% |
+  | Llama 2 7B | | unchanged |
+
+  - Llama 2 with a TinyLlama draft, K3: 2.0–2.7 s vs 2.5–2.7 s plain, faster on all 4 prompts.
+  - Speculative output equals normal output: 18/18.
+  - Same text with `SSD_LLM_CUDA_DEVICE=0,0` and with `--gpu-layers 12`.
+- Checks: fmt, clippy (with and without cuda) clean; tests 570 / 570 (`0,0`) / 548 pass. The test asserts that graphs were captured and that replays are bit-exact.
+- Not yet merged into `feat/multi-gpu`; decide whether it goes into that PR or its own.
+
 ## What the branch contains
 
 1. **Several GPUs for one model** (`src/cuda/placement.rs`, `src/cuda/mod.rs`). Layers fill the GPU with the most free VRAM first. Each GPU has its own context, weight cache and KV copy. `SSD_LLM_CUDA_DEVICE` and `SSD_LLM_CUDA_VRAM_MB` take lists. All GPUs are used by default.
@@ -53,7 +74,8 @@ Where the work stands and how to pick it up again. Delete this file before the b
    - Check speed.
 2. Open the PR for `feat/multi-gpu`. Delete this file first.
 3. Optional speed work:
-   - Capture the Llama-family decode in a CUDA graph, as Gemma 4 already does. This cuts launch cost, which is what limits a small draft model. It needs the int8 path's per-call allocations moved to persistent buffers first.
+   - ~~Capture the Llama-family decode in a CUDA graph~~: done on `feat/llama-cuda-graph` (see above).
+   - The output head is still separate launches plus a download per token. It could join the graph.
    - Try a draft that matches the target better: a base TinyLlama rather than the Chat model, or a same-family draft.
 4. RAM plan (`docs/ram-utilization-plan.md`): items 1–3 are done (3 is opt-in). Items 4 (preload/keep the model in RAM), 5 (remember conversations) and 6 (several models in one server) remain.
 

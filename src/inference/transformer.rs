@@ -2517,6 +2517,16 @@ mod tests {
             assert!(cuda.decode_token(&layers, &shape, 0, &mut six_kv, &mut h, 30 + i));
             six.extend(h);
         }
+        // The single tokens after the first replayed the captured decode,
+        // at later positions and with longer caches.
+        assert!(
+            six_kv.parts_mut(cuda.index()).1.graphed(1),
+            "no graph captured"
+        );
+        assert!(
+            three_kv.parts_mut(cuda.index()).1.graphed(2),
+            "no graph captured"
+        );
         assert_eq!(one, three, "one call of six vs three of two");
         assert_eq!(one, six, "one call of six vs six single tokens");
         for l in 0..n_layers {

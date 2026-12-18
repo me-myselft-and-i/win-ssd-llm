@@ -947,12 +947,14 @@ __device__ float block_reduce(float v, float* red, bool is_max) {
 }
 
 // RoPE on the adjacent pairs (x[2i], x[2i+1]) of `n_heads` heads, as
-// rope_f32_multi_head does on the CPU. One thread per pair.
+// rope_f32_multi_head does on the CPU. One thread per pair. The position is
+// `pos`, plus `*posd` if given (so a captured graph serves every position).
 extern "C" __global__ void rope_pairs(float* __restrict__ x, int n_heads, int head_dim,
-                                      int pos, float theta) {
+                                      int pos, float theta, const int* __restrict__ posd) {
     int half = head_dim >> 1;
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n_heads * half) return;
+    if (posd) pos += *posd;
     int h = t / half, i = t - h * half;
     float freq = 1.0f / powf(theta, (float)(2 * i) / (float)head_dim);
     float s, c;
@@ -968,13 +970,16 @@ extern "C" __global__ void rope_pairs(float* __restrict__ x, int n_heads, int he
 // scores, then each thread one output dimension. `scores` is scratch with
 // `stride` floats per head. With outq (head_dim % 32 == 0), the output is
 // also quantized for the mmq kernels into outq and outd, as quantize_q8
-// would: each warp writes 32 consecutive dimensions.
+// would: each warp writes 32 consecutive dimensions. `*seqd`, if given, is
+// added to seq_len (stride must then cover the sum).
 extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ K,
                                        const float* __restrict__ V, float* __restrict__ out,
                                        float* __restrict__ scores, int seq_len, int stride,
                                        int n_head, int n_head_kv, int head_dim, float scale,
-                                       signed char* __restrict__ outq, float* __restrict__ outd) {
+                                       signed char* __restrict__ outq, float* __restrict__ outd,
+                                       const int* __restrict__ seqd) {
     __shared__ float red[32];
+    if (seqd) seq_len += *seqd;
     const float neg_inf = __int_as_float(0xff800000);
     int h = blockIdx.x;
     int group = max(n_head / max(n_head_kv, 1), 1);
@@ -1011,6 +1016,22 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
         out[(size_t)h * head_dim + d] = acc;
         if (outq) q8_store(acc, outq, outd, (size_t)h * head_dim + d);
     }
+}
+
+// The new key and value rows (`rows` floats each) into the caches K and V
+// from row `*seqd` on, and into `out` as [k | v]. One thread per float.
+extern "C" __global__ void kv_append(const float* __restrict__ k, const float* __restrict__ v,
+                                     float* __restrict__ K, float* __restrict__ V,
+                                     float* __restrict__ out, int rows, int kv_dim,
+                                     const int* __restrict__ seqd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    size_t at = (size_t)*seqd * kv_dim + i;
+    float kv = k[i], vv = v[i];
+    K[at] = kv;
+    V[at] = vv;
+    out[i] = kv;
+    out[rows + i] = vv;
 }
 
 // ---- Gemma 4 decode --------------------------------------------------------

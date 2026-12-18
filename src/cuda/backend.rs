@@ -5,10 +5,10 @@ use super::{DecodeLayer, DecodeShape, QMatrix, MIN_GPU_ELEMENTS};
 use crate::inference::kv_cache::{KvCache, LayerKvCache};
 use crate::inference::qmatmul::random_quant_matrix;
 use crate::model::gguf::GgmlType;
-use cudarc::driver::sys::CUdevice_attribute;
+use cudarc::driver::sys::{CUdevice_attribute, CUgraphInstantiate_flags, CUstreamCaptureMode};
 use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr, DeviceRepr, DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView,
+    CudaViewMut, DevicePtr, DeviceRepr, DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::collections::HashSet;
@@ -161,6 +161,53 @@ pub struct GpuKv {
     /// The model layer its first layer is.
     first: usize,
     mirrored: Vec<usize>,
+    /// The decode's buffers, kept so its work can be replayed as a graph.
+    work: Option<DecodeWork>,
+    /// The decode of n tokens as a graph (at index n - 1), with the weight
+    /// cache's eviction count when it was captured.
+    graphs: Vec<Option<(CudaGraph, u64)>>,
+    /// Set if capturing failed: the work is then launched kernel by kernel.
+    no_graph: bool,
+}
+
+// SAFETY: the graphs' handles are only used under the cache owner's `&mut`
+// and the backend's lock (CUDA graphs only need external serialization).
+unsafe impl Send for GpuKv {}
+
+impl GpuKv {
+    /// Whether the decode of `n_tok` tokens is held as a graph.
+    #[cfg(test)]
+    pub fn graphed(&self, n_tok: usize) -> bool {
+        self.graphs.get(n_tok - 1).is_some_and(|g| g.is_some())
+    }
+}
+
+/// Tokens the decode's buffers hold at least, so that checking a few draft
+/// tokens doesn't reallocate them.
+const DECODE_WORK_TOKENS: usize = 8;
+
+/// The buffers the decode of up to `nt` tokens works in.
+struct DecodeWork {
+    nt: usize,
+    /// `[n_embd, q_dim, kv_dim, n_ff, n_layers]` they were sized for.
+    dims: [usize; 5],
+    x: CudaSlice<f32>,
+    xn: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k_new: CudaSlice<f32>,
+    v_new: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    tmp: CudaSlice<f32>,
+    gy: CudaSlice<f32>,
+    uy: CudaSlice<f32>,
+    /// Attention scores, `cap` per head.
+    scores: CudaSlice<f32>,
+    /// The output hidden states, then each layer's new K and V rows.
+    out: CudaSlice<f32>,
+    scratch: Q8Input,
+    /// The first token's position and the rows already cached, uploaded
+    /// per call and read by the kernels, so one graph serves every call.
+    at: CudaSlice<i32>,
 }
 
 /// Cache keys of one [`DecodeLayer`]'s weights.
@@ -229,6 +276,7 @@ struct Inner {
     rms_norm: CudaFunction,
     rope: CudaFunction,
     attn: CudaFunction,
+    kv_append: CudaFunction,
     /// Gemma 4's decode (see `gemma4_gpu.rs`).
     g4: Gemma4Kernels,
     /// The kernels of each `QFmt`.
@@ -1350,7 +1398,7 @@ impl Inner {
     #[allow(clippy::too_many_arguments)]
     fn ffn_dev_q(
         &self,
-        [kg, ku, kd]: &[WeightKey; 3],
+        keys: &[WeightKey; 3],
         x: &CudaView<f32>,
         xq: Option<&Q8Input>,
         scratch: Option<&Q8Input>,
@@ -1362,14 +1410,31 @@ impl Inner {
         // SAFETY: both are written in full by the gate/up projections.
         let mut gy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
         let mut uy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
+        let shape = (n_ff, n_embd, nt);
+        self.ffn_dev_in(keys, x, xq, scratch, (&mut gy, &mut uy), out, shape)
+    }
+
+    /// [`Self::ffn_dev_q`] in the buffers `gy` and `uy` (room for `nt *
+    /// n_ff` each), so it allocates nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn ffn_dev_in(
+        &self,
+        [kg, ku, kd]: &[WeightKey; 3],
+        x: &CudaView<f32>,
+        xq: Option<&Q8Input>,
+        scratch: Option<&Q8Input>,
+        (gy, uy): (&mut CudaSlice<f32>, &mut CudaSlice<f32>),
+        out: &mut CudaViewMut<f32>,
+        (n_ff, n_embd, nt): (usize, usize, usize),
+    ) -> Result<(), DriverError> {
         let (wg, wu, wd) = (self.dev(kg), self.dev(ku), self.dev(kd));
         self.launch_wq(wg, x, xq, &mut gy.slice_mut(..), n_ff, n_embd, nt)?;
         self.launch_wq(wu, x, xq, &mut uy.slice_mut(..), n_ff, n_embd, nt)?;
         // The projections above are queued before SwiGLU overwrites scratch.
         let gq = scratch.filter(|_| uses_q8([wd]) && n_ff.is_multiple_of(32));
         match gq {
-            Some(gq) => self.launch_silu_mul_q8(&mut gy, &uy, gq, nt * n_ff)?,
-            None => self.launch_silu_mul(&mut gy, &uy, nt * n_ff)?,
+            Some(gq) => self.launch_silu_mul_q8(gy, uy, gq, nt * n_ff)?,
+            None => self.launch_silu_mul(gy, uy, nt * n_ff)?,
         }
         self.launch_wq(wd, &gy.slice(..), gq, out, n_embd, n_ff, nt)
     }
@@ -1652,6 +1717,13 @@ impl Inner {
     /// The decode of `nt` consecutive tokens through all `layers`, on device.
     /// Returns their output hidden states (token-major), then for each layer
     /// the tokens' new K rows followed by their new V rows.
+    ///
+    /// The work runs in buffers kept in `kv`, reading the position from
+    /// device memory, so it is captured into a CUDA graph the first time
+    /// for each token count and replayed after that: one launch instead of
+    /// about twenty per layer, which is most of a small model's time. It is
+    /// captured again when the weight cache drops anything (a weight could
+    /// then live elsewhere) or the buffers are reallocated.
     #[allow(clippy::too_many_arguments)]
     fn decode_dev(
         &self,
@@ -1664,6 +1736,116 @@ impl Inner {
         position: usize,
         shape: &DecodeShape,
     ) -> Result<Vec<f32>, DriverError> {
+        let (n_embd, n_layers) = (hidden.len() / nt, layers.len());
+        let (q_dim, kv_dim) = (
+            shape.n_head * shape.head_dim,
+            shape.n_head_kv * shape.head_dim,
+        );
+        let n_ff = layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+        let dims = [n_embd, q_dim, kv_dim, n_ff, n_layers];
+        if kv.work.as_ref().is_none_or(|w| w.nt < nt || w.dims != dims) {
+            kv.graphs.clear();
+            kv.work = None;
+            let cap_nt = nt.max(DECODE_WORK_TOKENS);
+            kv.work = Some(self.decode_work(cap_nt, dims, kv.cap, shape.n_head)?);
+        }
+        let evictions = self.cache.evictions();
+        let GpuKv {
+            k,
+            v,
+            cap,
+            work,
+            graphs,
+            no_graph,
+            ..
+        } = kv;
+        let (Some(kb), Some(vb)) = (k.as_mut(), v.as_mut()) else {
+            unreachable!("ensure_kv allocated both");
+        };
+        let work = work.as_mut().expect("allocated above");
+        let cap = *cap;
+        self.stream
+            .memcpy_htod(hidden, &mut work.x.slice_mut(..hidden.len()))?;
+        self.stream
+            .memcpy_htod(&[position as i32, seq as i32], &mut work.at)?;
+
+        if graphs.len() < nt {
+            graphs.resize_with(nt, || None);
+        }
+        let graph = &mut graphs[nt - 1];
+        if graph.as_ref().is_some_and(|(_, n)| *n != evictions) {
+            *graph = None;
+        }
+        if graph.is_none() && !*no_graph {
+            self.stream
+                .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let encoded = self.decode_encode(layers, keys, (kb, vb, cap), work, nt, shape);
+            let captured = self.stream.end_capture(CUgraphInstantiate_flags(0));
+            match (encoded, captured) {
+                (Ok(()), Ok(Some(g))) => *graph = Some((g, evictions)),
+                (encoded, captured) => {
+                    warn!(
+                        "CUDA graph capture of the decode failed ({:?}, {:?}); \
+                         launching its kernels one by one",
+                        encoded.err(),
+                        captured.err()
+                    );
+                    *no_graph = true;
+                }
+            }
+        }
+        match graph {
+            Some((g, _)) => g.launch()?,
+            None => self.decode_encode(layers, keys, (kb, vb, cap), work, nt, shape)?,
+        }
+        let len = nt * n_embd + n_layers * 2 * nt * kv_dim;
+        self.stream.clone_dtoh(&work.out.slice(..len))
+    }
+
+    /// Buffers for the decode of up to `nt` tokens with the sizes `dims`
+    /// (see [`DecodeWork`]) and a cache of `cap` rows.
+    fn decode_work(
+        &self,
+        nt: usize,
+        dims: [usize; 5],
+        cap: usize,
+        n_head: usize,
+    ) -> Result<DecodeWork, DriverError> {
+        let [n_embd, q_dim, kv_dim, n_ff, n_layers] = dims;
+        // SAFETY: each buffer is written before it is read.
+        let a = |len: usize| unsafe { self.stream.alloc::<f32>(len) };
+        let widest = n_embd.max(q_dim).max(n_ff).next_multiple_of(32);
+        Ok(DecodeWork {
+            nt,
+            dims,
+            x: a(nt * n_embd)?,
+            xn: a(nt * n_embd)?,
+            q: a(nt * q_dim)?,
+            k_new: a(nt * kv_dim)?,
+            v_new: a(nt * kv_dim)?,
+            attn: a(nt * q_dim)?,
+            tmp: a(nt * n_embd)?,
+            gy: a(nt * n_ff)?,
+            uy: a(nt * n_ff)?,
+            scores: a(n_head * cap)?,
+            out: a(nt * n_embd + n_layers * 2 * nt * kv_dim)?,
+            scratch: self.q8_input(nt * widest)?,
+            at: self.stream.alloc_zeros::<i32>(2)?,
+        })
+    }
+
+    /// Queue the decode of `nt` tokens from `b.x` into `b.out`: only
+    /// launches, reading the position and cache length from `b.at`, so the
+    /// queue can be captured as a graph.
+    fn decode_encode(
+        &self,
+        layers: &[DecodeLayer],
+        keys: &[DecodeKeys],
+        (kb, vb, cap): (&mut CudaSlice<f32>, &mut CudaSlice<f32>, usize),
+        b: &mut DecodeWork,
+        nt: usize,
+        shape: &DecodeShape,
+    ) -> Result<(), DriverError> {
         let DecodeShape {
             n_head,
             n_head_kv,
@@ -1671,40 +1853,38 @@ impl Inner {
             rope_theta,
             eps,
         } = *shape;
-        let (n_embd, n_layers) = (hidden.len() / nt, layers.len());
-        let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
-        let (n, rows, layer_len) = (nt * n_embd, nt * kv_dim, kv.cap * kv_dim);
-        let (Some(kb), Some(vb)) = (kv.k.as_mut(), kv.v.as_mut()) else {
-            unreachable!("ensure_kv allocated both");
-        };
-        let mut x = self.stream.clone_htod(hidden)?;
-        // SAFETY: each buffer is written in full before it is read.
-        let mut xn = unsafe { self.stream.alloc::<f32>(n) }?;
-        let mut q = unsafe { self.stream.alloc::<f32>(nt * q_dim) }?;
-        let mut k_new = unsafe { self.stream.alloc::<f32>(rows) }?;
-        let mut v_new = unsafe { self.stream.alloc::<f32>(rows) }?;
-        let mut attn = unsafe { self.stream.alloc::<f32>(nt * q_dim) }?;
-        let mut tmp = unsafe { self.stream.alloc::<f32>(n) }?;
-        let mut scores = unsafe { self.stream.alloc::<f32>(n_head * (seq + nt)) }?;
-        let mut out = unsafe { self.stream.alloc::<f32>(n + n_layers * 2 * rows) }?;
-        // Inputs quantized once for all the matrices that read them.
-        let widest = layers
-            .iter()
-            .map(|l| l.gate.rows)
-            .fold(n_embd.max(q_dim), usize::max);
-        let scratch = self.q8_input(nt * widest)?;
+        let [n_embd, q_dim, kv_dim, _, _] = b.dims;
+        let (n, rows, layer_len) = (nt * n_embd, nt * kv_dim, cap * kv_dim);
+        let DecodeWork {
+            x,
+            xn,
+            q,
+            k_new,
+            v_new,
+            attn,
+            tmp,
+            gy,
+            uy,
+            scores,
+            out,
+            scratch,
+            at,
+            ..
+        } = b;
+        let (posd, seqd) = (at.slice(0..1), at.slice(1..2));
         for (l, (layer, k)) in layers.iter().zip(keys).enumerate() {
             let projections = [
-                (self.dev(&k.q), &mut q, q_dim),
-                (self.dev(&k.k), &mut k_new, kv_dim),
-                (self.dev(&k.v), &mut v_new, kv_dim),
+                (self.dev(&k.q), &mut *q, q_dim),
+                (self.dev(&k.k), &mut *k_new, kv_dim),
+                (self.dev(&k.v), &mut *v_new, kv_dim),
             ];
             let ws = [projections[0].0, projections[1].0, projections[2].0];
+            // Inputs quantized once for all the matrices that read them.
             let xq = self.launch_rms_norm_for(
                 &x.slice(..),
                 &self.norm(&k.attn_norm),
                 &mut xn.slice_mut(..),
-                &scratch,
+                scratch,
                 ws,
                 n_embd,
                 nt,
@@ -1714,39 +1894,34 @@ impl Inner {
                 self.launch_wq(w, &xn.slice(..), xq, &mut y.slice_mut(..), rows, n_embd, nt)?;
             }
             for t in 0..nt {
-                let pos = position + t;
                 let qt = &mut q.slice_mut(t * q_dim..(t + 1) * q_dim);
-                self.launch_rope(qt, n_head, head_dim, pos, rope_theta)?;
+                self.launch_rope(qt, n_head, head_dim, t, rope_theta, &posd)?;
                 let kt = &mut k_new.slice_mut(t * kv_dim..(t + 1) * kv_dim);
-                self.launch_rope(kt, n_head_kv, head_dim, pos, rope_theta)?;
+                self.launch_rope(kt, n_head_kv, head_dim, t, rope_theta, &posd)?;
             }
             // The tokens' rows go in the cache after its contents, and out.
-            let row = l * layer_len + seq * kv_dim;
+            let cached = l * layer_len..(l + 1) * layer_len;
             let new_kv = n + l * 2 * rows;
-            for (src, cache, at) in [
-                (&k_new, &mut *kb, new_kv),
-                (&v_new, &mut *vb, new_kv + rows),
-            ] {
-                self.stream
-                    .memcpy_dtod(src, &mut cache.slice_mut(row..row + rows))?;
-                self.stream
-                    .memcpy_dtod(src, &mut out.slice_mut(at..at + rows))?;
-            }
+            self.launch_kv_append(
+                (&k_new.slice(..rows), &v_new.slice(..rows)),
+                &mut kb.slice_mut(cached.clone()),
+                &mut vb.slice_mut(cached.clone()),
+                &mut out.slice_mut(new_kv..new_kv + 2 * rows),
+                kv_dim,
+                &seqd,
+            )?;
             // Token t attends to the cache and to tokens 0..=t; the output
             // is quantized there for wo if it takes int8 inputs.
             let wo = self.dev(&k.o);
-            let aq = (uses_q8([wo]) && head_dim.is_multiple_of(32)).then_some(&scratch);
+            let aq = (uses_q8([wo]) && head_dim.is_multiple_of(32)).then_some(&*scratch);
             for t in 0..nt {
-                let seq_len = seq + t + 1;
-                let cached = l * layer_len..l * layer_len + seq_len * kv_dim;
                 self.launch_attn(
                     &q.slice(t * q_dim..(t + 1) * q_dim),
-                    &kb.slice(cached.clone()),
-                    &vb.slice(cached),
+                    (&kb.slice(cached.clone()), &vb.slice(cached.clone())),
                     &mut attn.slice_mut(t * q_dim..(t + 1) * q_dim),
                     aq.map(|s| (s, t * q_dim)),
-                    &mut scores.slice_mut(..),
-                    seq_len,
+                    (&mut scores.slice_mut(..), cap),
+                    (t + 1, &seqd),
                     shape,
                 )?;
             }
@@ -1765,71 +1940,99 @@ impl Inner {
                 &x.slice(..),
                 &self.norm(&k.ffn_norm),
                 &mut xn.slice_mut(..),
-                &scratch,
+                scratch,
                 ffn_in,
                 n_embd,
                 nt,
                 eps,
             )?;
-            self.ffn_dev_q(
+            self.ffn_dev_in(
                 &k.ffn,
                 &xn.slice(..),
                 fq,
-                Some(&scratch),
+                Some(&*scratch),
+                (&mut *gy, &mut *uy),
                 &mut tmp.slice_mut(..),
-                layer.gate.rows,
-                n_embd,
-                nt,
+                (layer.gate.rows, n_embd, nt),
             )?;
             self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n)?;
         }
-        self.stream.memcpy_dtod(&x, &mut out.slice_mut(..n))?;
-        self.stream.clone_dtoh(&out)
+        self.stream
+            .memcpy_dtod(&x.slice(..n), &mut out.slice_mut(..n))
+    }
+
+    /// The new rows `k` and `v` into the layer caches `kc` and `vc` from the
+    /// row `*seqd` on, and into `out` as `[k | v]`.
+    fn launch_kv_append(
+        &self,
+        (k, v): (&CudaView<f32>, &CudaView<f32>),
+        kc: &mut CudaViewMut<f32>,
+        vc: &mut CudaViewMut<f32>,
+        out: &mut CudaViewMut<f32>,
+        kv_dim: usize,
+        seqd: &CudaView<i32>,
+    ) -> Result<(), DriverError> {
+        let rows = k.len();
+        assert!(v.len() == rows && out.len() >= 2 * rows && seqd.len() == 1);
+        let (rows_i, kv_dim_i) = (rows as i32, kv_dim as i32);
+        let mut b = self.stream.launch_builder(&self.kv_append);
+        b.arg(k).arg(v).arg(kc).arg(vc).arg(out);
+        b.arg(&rows_i).arg(&kv_dim_i).arg(seqd);
+        // SAFETY: argument types and order match `kv_append`; k, v and out
+        // sized as asserted, and the caller keeps *seqd * kv_dim + rows
+        // within kc and vc (decode_tokens checks seq + n_tok <= cap).
+        unsafe { b.launch(elementwise_cfg(rows)) }?;
+        Ok(())
     }
 
     /// RoPE in place on `n_heads` consecutive heads of `x`.
+    /// The position is `offset` plus `*posd`.
     fn launch_rope(
         &self,
         x: &mut CudaViewMut<f32>,
         n_heads: usize,
         head_dim: usize,
-        position: usize,
+        offset: usize,
         theta: f32,
+        posd: &CudaView<i32>,
     ) -> Result<(), DriverError> {
         let pairs = n_heads * head_dim / 2;
-        assert!(x.len() >= n_heads * head_dim);
-        let (nh, hd, pos) = (n_heads as i32, head_dim as i32, position as i32);
+        assert!(x.len() >= n_heads * head_dim && posd.len() == 1);
+        let (nh, hd, pos) = (n_heads as i32, head_dim as i32, offset as i32);
         let mut b = self.stream.launch_builder(&self.rope);
-        b.arg(x).arg(&nh).arg(&hd).arg(&pos).arg(&theta);
+        b.arg(x).arg(&nh).arg(&hd).arg(&pos).arg(&theta).arg(posd);
         // SAFETY: argument types and order match `rope_pairs`; x holds
         // n_heads * head_dim elements (asserted).
         unsafe { b.launch(elementwise_cfg(pairs)) }?;
         Ok(())
     }
 
-    /// Attention of the query heads in `q` over `seq_len` rows of `k`, `v`,
+    /// Attention of the query heads in `q` over the first `offset +
+    /// *seqd` rows of the layer caches `k`, `v` (rows `kv_dim` floats),
     /// into `out`, and quantized into `outq` from the offset given too if
-    /// given (head_dim a multiple of 32).
+    /// given (head_dim a multiple of 32). `scores` holds `stride` floats
+    /// per head; the caller keeps the row count within `stride` and the
+    /// caches (decode_tokens checks seq + n_tok <= cap).
     #[allow(clippy::too_many_arguments)]
     fn launch_attn(
         &self,
         q: &CudaView<f32>,
-        k: &CudaView<f32>,
-        v: &CudaView<f32>,
+        (k, v): (&CudaView<f32>, &CudaView<f32>),
         out: &mut CudaViewMut<f32>,
         outq: Option<(&Q8Input, usize)>,
-        scores: &mut CudaViewMut<f32>,
-        seq_len: usize,
+        (scores, stride): (&mut CudaViewMut<f32>, usize),
+        (offset, seqd): (usize, &CudaView<i32>),
         shape: &DecodeShape,
     ) -> Result<(), DriverError> {
         let (n_head, n_head_kv, head_dim) = (shape.n_head, shape.n_head_kv, shape.head_dim);
         let kv_dim = n_head_kv * head_dim;
         assert!(q.len() >= n_head * head_dim && out.len() >= n_head * head_dim);
-        assert!(k.len() >= seq_len * kv_dim && v.len() >= seq_len * kv_dim);
-        assert!(scores.len() >= n_head * seq_len);
+        assert!(k.len() >= stride * kv_dim && v.len() >= stride * kv_dim);
+        assert!(scores.len() >= n_head * stride && seqd.len() == 1);
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let (sl, nh, nkv, hd) = (
-            seq_len as i32,
+        let (sl, st, nh, nkv, hd) = (
+            offset as i32,
+            stride as i32,
             n_head as i32,
             n_head_kv as i32,
             head_dim as i32,
@@ -1845,19 +2048,20 @@ impl Inner {
         let null = 0u64;
         let mut b = self.stream.launch_builder(&self.attn);
         b.arg(q).arg(k).arg(v).arg(out).arg(scores);
-        b.arg(&sl).arg(&sl).arg(&nh).arg(&nkv).arg(&hd).arg(&scale);
+        b.arg(&sl).arg(&st).arg(&nh).arg(&nkv).arg(&hd).arg(&scale);
         match &views {
             Some((oq, od)) => b.arg(oq).arg(od),
             None => b.arg(&null).arg(&null),
         };
+        b.arg(seqd);
         let cfg = LaunchConfig {
             grid_dim: (n_head as u32, 1, 1),
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: argument types and order match `attn_decode` (one block per
-        // head, scores stride = seq_len; outq and outd null or q_dim bytes
-        // and q_dim / 32 scales); sizes asserted above.
+        // head; outq and outd null or q_dim bytes and q_dim / 32 scales);
+        // sizes asserted above, the row count kept within them by the caller.
         unsafe { b.launch(cfg) }?;
         Ok(())
     }
@@ -2200,6 +2404,7 @@ fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> 
     let rms_norm = load("rms_norm_rows")?;
     let rope = load("rope_pairs")?;
     let attn = load("attn_decode")?;
+    let kv_append = load("kv_append")?;
     let g4 = Gemma4Kernels {
         gelu_mul: load("gelu_mul")?,
         rms_plain: load("rms_norm_plain")?,
@@ -2260,6 +2465,7 @@ fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> 
             rms_norm,
             rope,
             attn,
+            kv_append,
             g4,
             qkernels,
             quantize_q8,
