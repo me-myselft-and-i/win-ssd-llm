@@ -18,12 +18,13 @@
 use crate::inference::chat_template::{format_chat, ChatTemplateFormat};
 use crate::inference::qwen3next;
 use crate::inference::sampler::Sampler;
+use crate::inference::speculative::{self, SpeculativeConfig, SpeculativeStreamingGenerator};
 use crate::inference::transformer::{self, GenerationResult, InferenceConfig};
 use crate::model::cache::LayerCache;
 use crate::model::gguf::GgufFile;
 use crate::model::split_gguf::SplitModel;
 use crate::ssd::streamer::SsdStreamer;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -40,11 +41,14 @@ pub struct ServerConfig {
     pub memory_budget: usize,
     /// The name to report for the model; by default its file name.
     pub model_name: Option<String>,
+    /// A smaller model of the same family for speculative decoding, used for
+    /// Llama-family models.
     pub draft_model_path: Option<PathBuf>,
+    /// Tokens the draft model proposes per round, or the first count if
+    /// `adaptive_draft`.
     pub draft_ahead: usize,
     pub adaptive_draft: bool,
     pub prompt_cache: bool,
-    pub max_batch: usize,
     pub tensor_parallel: usize,
     pub paged_kv: bool,
     pub paged_kv_blocks: usize,
@@ -65,6 +69,9 @@ struct ModelContext {
     /// Set for a Qwen3-Next or Gemma 4 model, which has its own forward pass and
     /// tokenizer; `gguf` then only describes the model.
     qwen: Option<qwen3next::Session<'static>>,
+    /// `draft_ahead` and `adaptive_draft`, used when `Engine::draft` is set.
+    draft_ahead: usize,
+    adaptive_draft: bool,
     /// Everything generation changes. Held for a whole request, so requests
     /// that run the model take turns.
     engine: Mutex<Engine>,
@@ -78,6 +85,34 @@ struct Engine {
     /// Qwen3-Next states after recent prompts and replies, so a chat that
     /// resends its history only processes the new messages.
     conversations: qwen3next::CheckpointCache,
+    /// The draft model for speculative decoding, if the server has one.
+    draft: Option<DraftModel>,
+}
+
+/// A draft model and its layer cache.
+struct DraftModel {
+    gguf: GgufFile,
+    streamer: SsdStreamer,
+    cache: LayerCache,
+}
+
+/// Load the draft model at `path` with a quarter of the memory budget, as `run`
+/// does.
+fn load_draft(path: &std::path::Path, target: &GgufFile, budget: usize) -> Result<DraftModel> {
+    let gguf = GgufFile::open(path).with_context(|| format!("draft model {}", path.display()))?;
+    crate::inference::check_arch(gguf.architecture(), false).context("draft model")?;
+    if gguf.vocab_size() != target.vocab_size() {
+        warn!(
+            "The draft model's vocabulary ({} tokens) differs from the model's ({}): few drafts will be accepted",
+            gguf.vocab_size(),
+            target.vocab_size()
+        );
+    }
+    Ok(DraftModel {
+        streamer: SsdStreamer::new(path, budget / 4)?,
+        cache: LayerCache::new(budget / 4),
+        gguf,
+    })
 }
 
 /// Memory for [`Engine::conversations`]. One Qwen3-Coder-Next checkpoint
@@ -94,6 +129,37 @@ impl ModelContext {
         self.engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The speculative decoding settings for a request, if the server has a
+    /// draft model and the request only asks for what speculative decoding
+    /// supports: temperature, top-k, top-p and a token limit. Anything else
+    /// (penalties, grammar, Mirostat, min-p, tail-free sampling, a seed) uses
+    /// the model alone.
+    fn speculative(&self, engine: &Engine, config: &InferenceConfig) -> Option<SpeculativeConfig> {
+        if engine.draft.is_none() || self.qwen.is_some() {
+            return None;
+        }
+        let plain = config.repetition_penalty == 1.0
+            && config.frequency_penalty == 0.0
+            && config.presence_penalty == 0.0
+            && !(config.tfs_z > 0.0 && config.tfs_z < 1.0)
+            && config.mirostat == 0
+            && config.grammar.is_empty()
+            && config.min_p <= 0.0
+            && config.seed.is_none();
+        if !plain {
+            info!("Request uses sampling options speculative decoding lacks: no draft model");
+            return None;
+        }
+        Some(SpeculativeConfig {
+            temperature: config.temperature,
+            top_k: config.top_k,
+            top_p: config.top_p,
+            max_tokens: config.max_tokens,
+            draft_ahead: self.draft_ahead,
+            adaptive: self.adaptive_draft,
+        })
+    }
+
     /// Generate the whole reply to `prompt`.
     fn generate(
         &self,
@@ -101,6 +167,41 @@ impl ModelContext {
         prompt: &str,
         config: &InferenceConfig,
     ) -> Result<GenerationResult> {
+        if let Some(spec) = self.speculative(engine, config) {
+            let Engine {
+                streamer,
+                cache,
+                draft: Some(draft),
+                ..
+            } = engine
+            else {
+                unreachable!("speculative() checked the draft model");
+            };
+            let r = speculative::generate_speculative(
+                &self.gguf,
+                streamer,
+                cache,
+                &draft.gguf,
+                &draft.streamer,
+                &mut draft.cache,
+                prompt,
+                &spec,
+            )?;
+            info!(
+                "Speculative decoding: {}/{} drafts accepted, {} passes of the model for {} tokens",
+                r.draft_tokens_accepted,
+                r.draft_tokens_total,
+                r.target_forward_passes,
+                r.token_count
+            );
+            return Ok(GenerationResult {
+                text: r.text,
+                token_count: r.token_count,
+                tokens_per_sec: r.tokens_per_sec,
+                prompt_tokens: r.prompt_tokens,
+                kv_cache_bytes: r.kv_cache_bytes,
+            });
+        }
         if self.qwen.is_none() {
             return transformer::generate(
                 &self.gguf,
@@ -136,6 +237,29 @@ impl ModelContext {
         config: &InferenceConfig,
         sampler: &'c Sampler,
     ) -> Result<TokenStream<'c>> {
+        if let Some(spec) = self.speculative(engine, config) {
+            let Engine {
+                streamer,
+                cache,
+                draft: Some(draft),
+                ..
+            } = engine
+            else {
+                unreachable!("speculative() checked the draft model");
+            };
+            return Ok(TokenStream::Speculative(
+                speculative::generate_speculative_streaming(
+                    &self.gguf,
+                    streamer,
+                    cache,
+                    &draft.gguf,
+                    &draft.streamer,
+                    &mut draft.cache,
+                    prompt,
+                    &spec,
+                )?,
+            ));
+        }
         let Some(session) = &self.qwen else {
             return Ok(TokenStream::Llama(transformer::generate_streaming(
                 &self.gguf,
@@ -175,6 +299,8 @@ impl ModelContext {
 /// A reply being generated by whichever kind of model the server loaded.
 enum TokenStream<'c> {
     Llama(transformer::StreamingGenerator<'c>),
+    /// A Llama-family model checked by a draft model.
+    Speculative(SpeculativeStreamingGenerator<'c>),
     Qwen {
         /// `None` once the reply is complete and its checkpoint stored.
         gen: Option<qwen3next::Generation<'c, 'static>>,
@@ -188,6 +314,16 @@ impl TokenStream<'_> {
     fn next_token(&mut self) -> Result<Option<String>> {
         match self {
             TokenStream::Llama(gen) => gen.next_token(),
+            TokenStream::Speculative(gen) => {
+                let piece = gen.next_token()?;
+                if piece.is_none() {
+                    info!(
+                        "Speculative decoding: {}/{} drafts accepted, {} passes of the model",
+                        gen.draft_accepted, gen.draft_total, gen.target_passes
+                    );
+                }
+                Ok(piece)
+            }
             TokenStream::Qwen { gen, cache, stats } => {
                 let Some(g) = gen else {
                     return Ok(None);
@@ -210,7 +346,7 @@ impl TokenStream<'_> {
     fn stats(&self) -> Option<qwen3next::GenStats> {
         match self {
             TokenStream::Qwen { stats, .. } => stats.clone(),
-            TokenStream::Llama(_) => None,
+            TokenStream::Llama(_) | TokenStream::Speculative(_) => None,
         }
     }
 }
@@ -280,6 +416,32 @@ impl ApiServer {
             gguf.vocab_size()
         );
 
+        let draft = match &self.config.draft_model_path {
+            Some(_) if qwen.is_some() => {
+                warn!(
+                    "--draft-model ignored: speculative decoding supports Llama-family models, not {}",
+                    gguf.architecture()
+                );
+                None
+            }
+            Some(path) => {
+                let draft = load_draft(path, &gguf, self.config.memory_budget)?;
+                info!(
+                    "Speculative decoding: draft model {} ({} layers), {} tokens ahead{}",
+                    path.display(),
+                    draft.gguf.n_layers(),
+                    self.config.draft_ahead,
+                    if self.config.adaptive_draft {
+                        " at first (adaptive)"
+                    } else {
+                        ""
+                    }
+                );
+                Some(draft)
+            }
+            None => None,
+        };
+
         let adaptive_pinner = if self.config.adaptive_pin > 0 {
             Some(crate::model::cache::AdaptiveLayerPinner::new(
                 self.config.adaptive_pin,
@@ -294,11 +456,14 @@ impl ApiServer {
             model_name,
             model_path: self.config.model_path.clone(),
             qwen,
+            draft_ahead: self.config.draft_ahead.max(1),
+            adaptive_draft: self.config.adaptive_draft,
             engine: Mutex::new(Engine {
                 streamer,
                 cache,
                 adaptive_pinner,
                 conversations: qwen3next::CheckpointCache::new(CONVERSATION_CACHE_BYTES),
+                draft,
             }),
         });
         let open_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));

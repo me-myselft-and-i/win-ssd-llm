@@ -1,6 +1,5 @@
 pub mod attention;
 pub mod awq;
-pub mod batch_scheduler;
 pub mod bpe_gpt2;
 pub mod chat;
 pub mod chat_template;

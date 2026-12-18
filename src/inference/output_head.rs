@@ -7,14 +7,22 @@
 //! memory budget; otherwise the quantized bytes are used straight from the
 //! mmap and decoded row by row during the matvec, which costs no extra RAM
 //! (a 128k-vocabulary 8B model's head is over 2 GB as f32).
+//!
+//! With CUDA, the quantized weights go in the VRAM of the first GPU with room
+//! for them, when there is a kernel for their type. The layers are placed
+//! before the head is loaded, so with several GPUs that is often not the
+//! first one.
 
+use crate::cuda::{CudaGpu, DecodeHead};
+use crate::inference::qmatmul::{project_cpu, QMat};
+use crate::inference::qwen3next::place_output;
 use crate::metal::compute::{
     fused_rmsnorm_linear_f32_cpu, matvec_f32_simd, matvec_quantized_cpu, rmsnorm_f32_fast,
     MetalCompute,
 };
-use crate::model::gguf::{GgmlType, GgufFile};
+use crate::model::gguf::{GgmlType, GgufFile, TensorInfo};
 use crate::ssd::streamer::SsdStreamer;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Keep the head as f32 only if it uses at most this fraction of the budget.
 const F32_BUDGET_FRACTION: usize = 4;
@@ -22,6 +30,8 @@ const F32_BUDGET_FRACTION: usize = 4;
 enum Weight<'a> {
     F32(Vec<f32>),
     Quantized(&'a [u8], GgmlType),
+    /// Kept quantized in this GPU's VRAM.
+    Gpu(QMat<'a>, &'static CudaGpu),
     Missing,
 }
 
@@ -31,6 +41,70 @@ pub struct OutputHead<'a> {
     vocab_size: usize,
     n_embd: usize,
 }
+
+/// The head's weights `t` in VRAM, if a GPU has a kernel and room for them.
+/// Call it after the layers were placed: they come first.
+fn gpu_weight<'a>(
+    streamer: &'a SsdStreamer,
+    t: &TensorInfo,
+    vocab_size: usize,
+    n_embd: usize,
+) -> Option<Weight<'a>> {
+    if t.dimensions != [n_embd as u64, vocab_size as u64] {
+        return None;
+    }
+    let m = QMat {
+        data: streamer.tensor_bytes(t).ok()?,
+        dtype: t.dtype,
+        rows: vocab_size,
+        cols: n_embd,
+    };
+    let gpu = streamer.output_gpu(|| {
+        let gpu = place_output(m);
+        if let Some(gpu) = gpu {
+            debug!("Output head {} on GPU {}", t.name, gpu.index());
+        }
+        gpu
+    })?;
+    Some(Weight::Gpu(m, gpu))
+}
+
+/// The head for the GPU decode ([`CudaGpu::decode_with_head`]), and the
+/// GPU it is kept on: `None` if it isn't kept in VRAM or has no F32 norm.
+/// The decode computes what [`OutputHead::logits`] does, with the norm's
+/// output rounded to int8 as for every other matrix there.
+pub fn decode_head<'a>(
+    gguf: &GgufFile,
+    streamer: &'a SsdStreamer,
+    vocab_size: usize,
+    n_embd: usize,
+) -> Option<(DecodeHead<'a>, &'static CudaGpu)> {
+    let t = gguf
+        .find_tensor("output.weight")
+        .or_else(|| gguf.find_tensor("token_embd.weight"))?;
+    let Weight::Gpu(m, gpu) = gpu_weight(streamer, t, vocab_size, n_embd)? else {
+        return None;
+    };
+    let nt = gguf.find_tensor("output_norm.weight")?;
+    if nt.dimensions != [n_embd as u64] || nt.dtype != GgmlType::F32 {
+        return None;
+    }
+    let norm = crate::cuda::QMatrix {
+        data: streamer.tensor_bytes(nt).ok()?,
+        dtype: GgmlType::F32,
+        rows: 1,
+        cols: n_embd,
+    };
+    let head = DecodeHead {
+        norm,
+        output: m.gpu(),
+        eps: NORM_EPS,
+    };
+    Some((head, gpu))
+}
+
+/// Epsilon of the final RMSNorm.
+const NORM_EPS: f32 = 1e-5;
 
 impl<'a> OutputHead<'a> {
     pub fn load(
@@ -46,7 +120,8 @@ impl<'a> OutputHead<'a> {
         let tensor = gguf
             .find_tensor("output.weight")
             .or_else(|| gguf.find_tensor("token_embd.weight"));
-        let weight = match tensor {
+        let on_gpu = tensor.and_then(|t| gpu_weight(streamer, t, vocab_size, n_embd));
+        let weight = on_gpu.unwrap_or_else(|| match tensor {
             None => Weight::Missing,
             Some(t) => {
                 let f32_bytes = vocab_size * n_embd * 4;
@@ -71,7 +146,7 @@ impl<'a> OutputHead<'a> {
                     },
                 }
             }
-        };
+        });
         Self {
             norm,
             weight,
@@ -80,9 +155,10 @@ impl<'a> OutputHead<'a> {
         }
     }
 
-    /// A head that reads the weights straight from the mmap and decodes them
-    /// during each matvec. Nothing is copied, so it is cheap to build per call
-    /// in code paths that have nowhere to keep a loaded head.
+    /// A head that is cheap to build per call, for code paths that have
+    /// nowhere to keep a loaded one: it runs on the GPU if it has room there
+    /// (uploaded once per model), else it reads the weights straight from the
+    /// mmap and decodes them during each matvec. Nothing is copied in RAM.
     pub fn streaming(
         gguf: &GgufFile,
         streamer: &'a SsdStreamer,
@@ -95,10 +171,13 @@ impl<'a> OutputHead<'a> {
         let weight = gguf
             .find_tensor("output.weight")
             .or_else(|| gguf.find_tensor("token_embd.weight"))
-            .and_then(|t| streamer.tensor_bytes(t).ok().map(|raw| (raw, t.dtype)))
-            .map_or(Weight::Missing, |(raw, dtype)| {
-                Weight::Quantized(raw, dtype)
-            });
+            .and_then(|t| {
+                gpu_weight(streamer, t, vocab_size, n_embd).or_else(|| {
+                    let raw = streamer.tensor_bytes(t).ok()?;
+                    Some(Weight::Quantized(raw, t.dtype))
+                })
+            })
+            .unwrap_or(Weight::Missing);
         Self {
             norm,
             weight,
@@ -119,7 +198,7 @@ impl<'a> OutputHead<'a> {
             (Weight::Quantized(raw, dtype), norm) => {
                 let mut x = hidden.to_vec();
                 if let Some(nw) = norm {
-                    rmsnorm_f32_fast(&mut x, nw, 1e-5);
+                    rmsnorm_f32_fast(&mut x, nw, NORM_EPS);
                 }
                 let y = match compute {
                     Some(c) => c.matvec_quantized(raw, &x, vocab, n_embd, *dtype),
@@ -130,7 +209,57 @@ impl<'a> OutputHead<'a> {
                     vec![0.0; vocab]
                 })
             }
+            (Weight::Gpu(m, gpu), norm) => {
+                let mut x = hidden.to_vec();
+                if let Some(nw) = norm {
+                    rmsnorm_f32_fast(&mut x, nw, NORM_EPS);
+                }
+                gpu.project_q(&[m.gpu()], &x, 1)
+                    .map_or_else(|| project_cpu(&[*m], &x, 1), Ok)
+                    .map(|mut ys| ys.remove(0))
+                    .unwrap_or_else(|e| {
+                        warn!("Output projection failed: {e}");
+                        vec![0.0; vocab]
+                    })
+            }
             (Weight::Missing, _) => vec![0.0; vocab],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::qmatmul::random_quant_matrix;
+
+    /// The head gives the CPU's logits on whichever GPU it was placed.
+    #[test]
+    fn test_gpu_head_matches_cpu() {
+        let (vocab_size, n_embd) = (512, 256);
+        let data = random_quant_matrix(GgmlType::Q6K, vocab_size, n_embd, 91);
+        let m = QMat {
+            data: &data,
+            dtype: GgmlType::Q6K,
+            rows: vocab_size,
+            cols: n_embd,
+        };
+        let hidden: Vec<f32> = (0..n_embd).map(|i| (i as f32 * 0.37).sin()).collect();
+        let head = |weight| OutputHead {
+            norm: Some(vec![0.5; n_embd]),
+            weight,
+            vocab_size,
+            n_embd,
+        };
+        let want = head(Weight::Quantized(&data, GgmlType::Q6K)).logits(&hidden, None);
+        let scale = want.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
+        for gpu in CudaGpu::all() {
+            assert!(gpu.ensure_resident(&[m.gpu()]));
+            let got = head(Weight::Gpu(m, gpu)).logits(&hidden, None);
+            assert_eq!(got.len(), want.len());
+            // The GPU multiplies with int8 inputs: under 1% of the scale.
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() <= 1e-2 * scale, "{g} vs {w}");
+            }
         }
     }
 }

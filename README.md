@@ -133,16 +133,17 @@ cargo build --release --features cuda
 - **What runs on the GPU:** the large matrix-vector products: the Q/K/V and attention output projections, the SwiGLU feed-forward and the vocabulary projection. Norms, RoPE and attention scores stay on the CPU, where they're cheaper than a PCIe round trip.
 - **VRAM:** Q4_0, Q8_0, Q4_K, Q5_K and Q6_K weights are kept in VRAM in their original quantized form and decoded inside the matmul kernels, so a 4.4 GB Mistral 7B Q4_K_M file takes about 4.4 GB of VRAM. Other types are converted to fp16. Windows' "Shared GPU memory" is not used: it is system RAM read over PCIe, which is slower than the CPU reading it directly.
 - **GPU/CPU layer split:** when the model is loaded, its layers are put in VRAM in order until the next one doesn't fit. Those first layers run on the GPU and the rest on the CPU, which reads their quantized weights straight from the memory-mapped file. `--gpu-layers N` (or `SSD_LLM_GPU_LAYERS=N`) runs at most the first N layers on the GPU, like llama.cpp's `-ngl`; `--gpu-layers 0` runs everything on the CPU. The split is printed at startup, e.g. `GPU/CPU split: layers 0..16 on the GPU (as many as fit), 16 on the CPU`.
+- **Several GPUs:** all NVIDIA GPUs are used for one model. Layers fill the one with the most free VRAM first, then the next, and the startup message lists which layers went where; a model that fits on the first GPU stays there. This adds up VRAM, it doesn't run the GPUs in parallel: a token goes through them one after the other, crossing once per GPU, so a GPU on a slow link such as Thunderbolt loses little. `SSD_LLM_CUDA_DEVICE` picks the GPUs and their order. Two limits: a Gemma 4 model split over GPUs runs its layers one round trip at a time, several times slower than on one GPU, and mixture-of-experts models only fill more VRAM with `SSD_LLM_HOT_EXPERTS` (layers are then spread in proportion to free VRAM, and each GPU keeps its own layers' experts). Tested by treating one GPU as two (`SSD_LLM_CUDA_DEVICE=0,0`), not yet on two physical GPUs.
 - **Whole tokens on the GPU:** for a dense Llama-style model, each generated token runs through all of its GPU layers in one go, including RMSNorm, RoPE and attention over a VRAM copy of those layers' KV cache, with one copy to the GPU and one back per token; then it continues through the CPU layers. The KV copy grows as the context does and needs `n_gpu_layers × 2 × kv_dim × 4` bytes per token (256 KB for all of Mistral 7B); if it doesn't fit, the GPU layers run one at a time with attention on the CPU.
 - At startup, `ssd-llm` prints `✓ CUDA GPU acceleration active: <GPU> …`, or the reason it fell back to the CPU.
 
 | Environment variable | Effect |
 |---|---|
 | `SSD_LLM_NO_CUDA=1` | Turn the CUDA backend off |
-| `SSD_LLM_CUDA_DEVICE=N` | Use GPU number N (default 0) |
-| `SSD_LLM_CUDA_VRAM_MB=N` | Limit the VRAM weight cache to N MiB (default: free VRAM minus 1 GiB) |
+| `SSD_LLM_CUDA_DEVICE=N[,N…]` | Use these GPUs, in this order, e.g. `1` or `1,0` (default: all, most free VRAM first) |
+| `SSD_LLM_CUDA_VRAM_MB=N[,N…]` | Limit each GPU's weight cache to N MiB, or give one number per GPU in the order above (default: free VRAM minus 1 GiB) |
 | `SSD_LLM_GPU_LAYERS=N` | Run at most the first N layers on the GPU (`--gpu-layers` overrides it) |
-| `SSD_LLM_HOT_EXPERTS=auto\|N` | Qwen3-Next MoE models: keep up to N often-used experts per layer in VRAM (`auto`: as many as fit). Off by default; see below |
+| `SSD_LLM_HOT_EXPERTS=auto\|N` | Qwen3-Next MoE models: keep up to N often-used experts per layer in VRAM (`auto`: as many as fit). Off by default and with `0`; see below |
 
 ### Qwen3-Next models (Qwen3-Coder-Next)
 
@@ -269,7 +270,7 @@ ssd-llm perplexity model.gguf wiki.txt --json  # CI/CD integration
 ssd-llm serve model.gguf --memory-budget 8G --port 11434
 
 # Speculative decoding with draft model (2-3x faster)
-ssd-llm run model-70b.gguf --draft-model model-1b.gguf --prompt "Hello" --draft-ahead 5
+ssd-llm run model-70b.gguf --draft-model model-1b.gguf --prompt "Hello" --draft-ahead 3
 
 # Adaptive draft length (auto-tunes K based on acceptance rate)
 ssd-llm run model-70b.gguf --draft-model model-1b.gguf --prompt "Hello" --adaptive-draft
@@ -283,8 +284,8 @@ ssd-llm run model.gguf --prompt "Hello" --prompt-cache
 # Tensor parallelism (auto-detected or manual)
 ssd-llm run model-70b.gguf --prompt "Hello" --tensor-parallel 4
 
-# Continuous batching server (handles 8 concurrent requests)
-ssd-llm serve model.gguf --memory-budget 8G --max-batch 8 --prompt-cache
+# Server with prompt caching
+ssd-llm serve model.gguf --memory-budget 8G --prompt-cache
 
 # PagedAttention with INT8-quantized SSD swapping (4x less I/O)
 ssd-llm serve model.gguf --memory-budget 8G --paged-kv --swap-quantize
@@ -459,7 +460,6 @@ src/
     speculative.rs     — Speculative decoding engine (draft + verify)
     tokenizer.rs       — BPE tokenizer with SentencePiece support
     prompt_cache.rs    — Prompt prefix KV state caching
-    batch_scheduler.rs — Continuous batching scheduler
     tensor_parallel.rs — Multi-threaded tensor parallelism
     grammar.rs         — GBNF grammar parser + constrained generation engine
   metal/
@@ -504,9 +504,11 @@ With a good draft model, 60-80% of tokens are accepted, meaning the target model
 ### Configuration
 
 - `--draft-model <path>` — Path to the draft GGUF model (same tokenizer family)
-- `--draft-ahead <K>` — Number of tokens to draft per round (default: 5, try 3-8)
+- `--draft-ahead <K>` — Number of tokens to draft per round (default: 3, try 2-8)
 
-Higher `draft-ahead` values give more potential speedup but waste more compute on rejections. Start with 5 and tune based on your model pair's acceptance rate.
+Higher `draft-ahead` values give more potential speedup but waste more compute on rejections. Start with 3 and tune based on your model pair's acceptance rate.
+
+Speculative decoding samples with the temperature, top-k and top-p it is given. At temperature 0 with CUDA it produces exactly the text the model produces alone: the GPU computes a token with the same numbers whether it is decoded alone or checked in a batch of drafts. `serve` uses the draft model for Llama-family models when a request asks for nothing more; requests with penalties, a grammar, Mirostat, min-p, tail-free sampling or a seed use the model alone.
 
 ## Prior Art & Research
 
