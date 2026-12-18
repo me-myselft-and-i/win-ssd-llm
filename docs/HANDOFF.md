@@ -13,9 +13,9 @@ Where the work stands and how to pick it up again. Delete this file before the b
   - `cargo test --release`: 548 passed.
   - No "skipping" lines in the CUDA test output. A failed GPU self-test makes every CUDA test skip silently, so always grep for that.
 
-## CUDA graph for the Llama decode (branch `feat/llama-cuda-graph`)
+## CUDA graph for the Llama decode
 
-Done 2026-12-17 evening while the user was away, on a branch made from `feat/multi-gpu` at `be8f054`, committed there as `perf: run the Llama-family GPU decode as a CUDA graph`. Not pushed. Changes are in `src/cuda/backend.rs`, `src/cuda/kernels.cu`, `src/inference/transformer.rs` (test) and `CHANGELOG.md` (the first Performance entry describes it).
+Done 2026-12-17 evening while the user was away, on a side branch, then fast-forwarded into `feat/multi-gpu` on 2026-12-18 (commits `d8b0b15` and `32e7f3b`; the side branch is deleted). Changes are in `src/cuda/backend.rs`, `src/cuda/kernels.cu`, `src/inference/transformer.rs` (test) and `CHANGELOG.md` (the first Performance entry describes it).
 
 - `decode_dev` now uploads the tokens and `[position, cached rows]` into buffers kept in `GpuKv` (`DecodeWork`). `decode_encode` queues the kernels, which read the position from device memory. The first call for each token count captures a graph (`GpuKv::graphs`), and later calls replay it. The graph is captured again when `cache.evictions()` changes or `ensure_kv` reallocates (which resets `GpuKv`).
 - Kernels: `rope_pairs` and `attn_decode` gained an optional `const int*` added to pos/seq_len, and the new `kv_append` replaces the 4 `memcpy_dtod` per layer. `ffn_dev_q` was split, so `ffn_dev_in` works in caller buffers.
@@ -32,7 +32,6 @@ Done 2026-12-17 evening while the user was away, on a branch made from `feat/mul
   - Speculative output equals normal output: 18/18.
   - Same text with `SSD_LLM_CUDA_DEVICE=0,0` and with `--gpu-layers 12`.
 - Checks: fmt, clippy (with and without cuda) clean; tests 570 / 570 (`0,0`) / 548 pass. The test asserts that graphs were captured and that replays are bit-exact.
-- Not yet merged into `feat/multi-gpu`; decide whether it goes into that PR or its own.
 - **Second commit (2026-12-18): the output head in the graph.**
   - `CudaGpu::decode_with_head` runs the final norm and the vocabulary projection in the same graph, when every layer runs on the GPU that keeps the head.
   - `transformer::decode_on_gpus` is the one GPU-layers helper for both `forward_pass` and `batch_forward_logits`; it returns the logits when the head ran.
@@ -81,8 +80,8 @@ Done 2026-12-17 evening while the user was away, on a branch made from `feat/mul
    - Check speed.
 2. Open the PR for `feat/multi-gpu`. Delete this file first.
 3. Optional speed work:
-   - ~~Capture the Llama-family decode in a CUDA graph~~: done on `feat/llama-cuda-graph` (see above).
-   - ~~The output head in the graph~~: done on `feat/llama-cuda-graph` (see below).
+   - ~~Capture the Llama-family decode in a CUDA graph~~: done (see above).
+   - ~~The output head in the graph~~: done (see above).
    - Try a draft that matches the target better: a base TinyLlama rather than the Chat model, or a same-family draft.
 4. RAM plan (`docs/ram-utilization-plan.md`): items 1–3 are done (3 is opt-in). Items 4 (preload/keep the model in RAM), 5 (remember conversations) and 6 (several models in one server) remain.
 
