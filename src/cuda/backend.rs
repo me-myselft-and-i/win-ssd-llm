@@ -1,7 +1,7 @@
 //! cudarc-based implementation of the CUDA backend (feature `cuda`).
 
 use super::cache::{weight_key, WeightCache, WeightKey};
-use super::{DecodeLayer, DecodeShape, QMatrix, MIN_GPU_ELEMENTS};
+use super::{DecodeHead, DecodeLayer, DecodeShape, QMatrix, MIN_GPU_ELEMENTS};
 use crate::inference::kv_cache::{KvCache, LayerKvCache};
 use crate::inference::qmatmul::random_quant_matrix;
 use crate::model::gguf::GgmlType;
@@ -163,8 +163,9 @@ pub struct GpuKv {
     mirrored: Vec<usize>,
     /// The decode's buffers, kept so its work can be replayed as a graph.
     work: Option<DecodeWork>,
-    /// The decode of n tokens as a graph (at index n - 1), with the weight
-    /// cache's eviction count when it was captured.
+    /// The decode of n tokens as a graph (at index 2(n - 1), and 2(n - 1) +
+    /// 1 with the output head), with the weight cache's eviction count
+    /// when it was captured.
     graphs: Vec<Option<(CudaGraph, u64)>>,
     /// Set if capturing failed: the work is then launched kernel by kernel.
     no_graph: bool,
@@ -177,8 +178,9 @@ unsafe impl Send for GpuKv {}
 impl GpuKv {
     /// Whether the decode of `n_tok` tokens is held as a graph.
     #[cfg(test)]
-    pub fn graphed(&self, n_tok: usize) -> bool {
-        self.graphs.get(n_tok - 1).is_some_and(|g| g.is_some())
+    pub fn graphed(&self, n_tok: usize, head: bool) -> bool {
+        let at = 2 * (n_tok - 1) + head as usize;
+        self.graphs.get(at).is_some_and(|g| g.is_some())
     }
 }
 
@@ -191,6 +193,8 @@ struct DecodeWork {
     nt: usize,
     /// `[n_embd, q_dim, kv_dim, n_ff, n_layers]` they were sized for.
     dims: [usize; 5],
+    /// The largest vocabulary they hold logits for (0: none).
+    vocab: usize,
     x: CudaSlice<f32>,
     xn: CudaSlice<f32>,
     q: CudaSlice<f32>,
@@ -202,12 +206,21 @@ struct DecodeWork {
     uy: CudaSlice<f32>,
     /// Attention scores, `cap` per head.
     scores: CudaSlice<f32>,
-    /// The output hidden states, then each layer's new K and V rows.
+    /// The output hidden states, then each layer's new K and V rows, then
+    /// the logits if the head ran.
     out: CudaSlice<f32>,
     scratch: Q8Input,
     /// The first token's position and the rows already cached, uploaded
     /// per call and read by the kernels, so one graph serves every call.
     at: CudaSlice<i32>,
+}
+
+/// Cache keys of a [`DecodeHead`]'s weights, and its sizes.
+struct HeadKeys {
+    norm: WeightKey,
+    output: WeightKey,
+    vocab: usize,
+    eps: f32,
 }
 
 /// Cache keys of one [`DecodeLayer`]'s weights.
@@ -913,8 +926,54 @@ impl CudaGpu {
         n_tok: usize,
         position: usize,
     ) -> bool {
+        self.decode_impl(layers, shape, first, kv, hidden, n_tok, position, None)
+            .is_some()
+    }
+
+    /// [`CudaGpu::decode_tokens`] through the model's last layers, then the
+    /// output head on every token's final hidden state in the same round
+    /// trip (and the same graph). Returns the tokens' logits, token-major;
+    /// `Some(None)` if the layers ran but the head didn't (it isn't resident
+    /// on this GPU, or its shapes don't fit), and `None`, changing nothing,
+    /// if the layers didn't run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_head(
+        &self,
+        layers: &[DecodeLayer],
+        shape: &DecodeShape,
+        first: usize,
+        kv: &mut KvCache,
+        hidden: &mut [f32],
+        n_tok: usize,
+        position: usize,
+        head: &DecodeHead,
+    ) -> Option<Option<Vec<f32>>> {
+        self.decode_impl(
+            layers,
+            shape,
+            first,
+            kv,
+            hidden,
+            n_tok,
+            position,
+            Some(head),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_impl(
+        &self,
+        layers: &[DecodeLayer],
+        shape: &DecodeShape,
+        first: usize,
+        kv: &mut KvCache,
+        hidden: &mut [f32],
+        n_tok: usize,
+        position: usize,
+        head: Option<&DecodeHead>,
+    ) -> Option<Option<Vec<f32>>> {
         if n_tok == 0 || !hidden.len().is_multiple_of(n_tok) {
-            return false;
+            return None;
         }
         let (n_layers, n_embd) = (layers.len(), hidden.len() / n_tok);
         let DecodeShape {
@@ -925,9 +984,10 @@ impl CudaGpu {
         } = *shape;
         let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
         if n_layers == 0 || first + n_layers > kv.n_layers() {
-            return false;
+            return None;
         }
         let range = first..first + n_layers;
+        let head = head.filter(|h| h.fits(n_embd));
         let seq = kv.layer(first).seq_len();
         let max_len = kv.max_seq_len();
         if n_head == 0
@@ -937,7 +997,7 @@ impl CudaGpu {
             || !layers.iter().all(|l| l.fits(n_embd, q_dim, kv_dim))
             || range.clone().any(|l| kv.layer(l).seq_len() != seq)
         {
-            return false;
+            return None;
         }
         let (kv_layers, gpu_kv) = kv.parts_mut(self.index);
         let kv_layers = &mut kv_layers[range];
@@ -954,12 +1014,24 @@ impl CudaGpu {
                 return Ok(None);
             }
             gpu_kv.first = first;
-            g.decode_dev(layers, &keys, gpu_kv, hidden, n_tok, seq, position, shape)
-                .map(Some)
+            let head = match head {
+                Some(h) => g.resident_head(h)?,
+                None => None,
+            };
+            let out = g.decode_dev(
+                layers,
+                &keys,
+                head.as_ref(),
+                gpu_kv,
+                hidden,
+                n_tok,
+                seq,
+                position,
+                shape,
+            )?;
+            Ok(Some((out, head.is_some())))
         });
-        let Some(out) = out else {
-            return false;
-        };
+        let (out, with_head) = out?;
         let n = n_tok * n_embd;
         hidden.copy_from_slice(&out[..n]);
         let rows = n_tok * kv_dim;
@@ -973,7 +1045,8 @@ impl CudaGpu {
             gpu_kv.mirrored[l] = layer.seq_len();
             layer.mark_unchanged();
         }
-        true
+        let logits_at = n + n_layers * 2 * rows;
+        Some(with_head.then(|| out[logits_at..].to_vec()))
     }
 
     /// Lock the context, run `f`, and turn driver errors into a permanent CPU
@@ -1645,6 +1718,27 @@ impl Inner {
         Ok(Some(keys))
     }
 
+    /// The keys of `head`'s weights if its matrix is resident (it was placed
+    /// on this GPU); `Ok(None)` if not. Never uploads the matrix: that
+    /// could evict others to make room.
+    fn resident_head(&mut self, head: &DecodeHead) -> Result<Option<HeadKeys>, DriverError> {
+        if !self.cache.contains(&qmatrix_key(&head.output)) {
+            return Ok(None);
+        }
+        let (Some(output), Some(norm)) = (
+            self.resident_q(&head.output)?,
+            self.resident_norm(&head.norm)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(HeadKeys {
+            norm,
+            output,
+            vocab: head.output.rows,
+            eps: head.eps,
+        }))
+    }
+
     /// Size `kv` for at least `needed` positions of `n_layers` layers. Growing
     /// it starts a fresh copy, filled again by `sync_kv`. `Ok(false)` if there
     /// isn't enough free VRAM.
@@ -1729,6 +1823,7 @@ impl Inner {
         &self,
         layers: &[DecodeLayer],
         keys: &[DecodeKeys],
+        head: Option<&HeadKeys>,
         kv: &mut GpuKv,
         hidden: &[f32],
         nt: usize,
@@ -1743,11 +1838,16 @@ impl Inner {
         );
         let n_ff = layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
         let dims = [n_embd, q_dim, kv_dim, n_ff, n_layers];
-        if kv.work.as_ref().is_none_or(|w| w.nt < nt || w.dims != dims) {
+        let vocab = head.map_or(0, |h| h.vocab);
+        if kv
+            .work
+            .as_ref()
+            .is_none_or(|w| w.nt < nt || w.dims != dims || w.vocab < vocab)
+        {
             kv.graphs.clear();
             kv.work = None;
             let cap_nt = nt.max(DECODE_WORK_TOKENS);
-            kv.work = Some(self.decode_work(cap_nt, dims, kv.cap, shape.n_head)?);
+            kv.work = Some(self.decode_work(cap_nt, dims, vocab, kv.cap, shape.n_head)?);
         }
         let evictions = self.cache.evictions();
         let GpuKv {
@@ -1769,17 +1869,17 @@ impl Inner {
         self.stream
             .memcpy_htod(&[position as i32, seq as i32], &mut work.at)?;
 
-        if graphs.len() < nt {
-            graphs.resize_with(nt, || None);
+        if graphs.len() < 2 * nt {
+            graphs.resize_with(2 * nt, || None);
         }
-        let graph = &mut graphs[nt - 1];
+        let graph = &mut graphs[2 * (nt - 1) + head.is_some() as usize];
         if graph.as_ref().is_some_and(|(_, n)| *n != evictions) {
             *graph = None;
         }
         if graph.is_none() && !*no_graph {
             self.stream
                 .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let encoded = self.decode_encode(layers, keys, (kb, vb, cap), work, nt, shape);
+            let encoded = self.decode_encode(layers, keys, head, (kb, vb, cap), work, nt, shape);
             let captured = self.stream.end_capture(CUgraphInstantiate_flags(0));
             match (encoded, captured) {
                 (Ok(()), Ok(Some(g))) => *graph = Some((g, evictions)),
@@ -1796,18 +1896,19 @@ impl Inner {
         }
         match graph {
             Some((g, _)) => g.launch()?,
-            None => self.decode_encode(layers, keys, (kb, vb, cap), work, nt, shape)?,
+            None => self.decode_encode(layers, keys, head, (kb, vb, cap), work, nt, shape)?,
         }
-        let len = nt * n_embd + n_layers * 2 * nt * kv_dim;
+        let len = nt * (n_embd + n_layers * 2 * kv_dim + vocab);
         self.stream.clone_dtoh(&work.out.slice(..len))
     }
 
     /// Buffers for the decode of up to `nt` tokens with the sizes `dims`
-    /// (see [`DecodeWork`]) and a cache of `cap` rows.
+    /// (see [`DecodeWork`]), logits of `vocab` and a cache of `cap` rows.
     fn decode_work(
         &self,
         nt: usize,
         dims: [usize; 5],
+        vocab: usize,
         cap: usize,
         n_head: usize,
     ) -> Result<DecodeWork, DriverError> {
@@ -1818,6 +1919,7 @@ impl Inner {
         Ok(DecodeWork {
             nt,
             dims,
+            vocab,
             x: a(nt * n_embd)?,
             xn: a(nt * n_embd)?,
             q: a(nt * q_dim)?,
@@ -1828,19 +1930,21 @@ impl Inner {
             gy: a(nt * n_ff)?,
             uy: a(nt * n_ff)?,
             scores: a(n_head * cap)?,
-            out: a(nt * n_embd + n_layers * 2 * nt * kv_dim)?,
+            out: a(nt * (n_embd + n_layers * 2 * kv_dim + vocab))?,
             scratch: self.q8_input(nt * widest)?,
             at: self.stream.alloc_zeros::<i32>(2)?,
         })
     }
 
-    /// Queue the decode of `nt` tokens from `b.x` into `b.out`: only
-    /// launches, reading the position and cache length from `b.at`, so the
-    /// queue can be captured as a graph.
+    /// Queue the decode of `nt` tokens from `b.x` into `b.out`, and the
+    /// output head if given: only launches, reading the position and cache
+    /// length from `b.at`, so the queue can be captured as a graph.
+    #[allow(clippy::too_many_arguments)]
     fn decode_encode(
         &self,
         layers: &[DecodeLayer],
         keys: &[DecodeKeys],
+        head: Option<&HeadKeys>,
         (kb, vb, cap): (&mut CudaSlice<f32>, &mut CudaSlice<f32>, usize),
         b: &mut DecodeWork,
         nt: usize,
@@ -1853,7 +1957,7 @@ impl Inner {
             rope_theta,
             eps,
         } = *shape;
-        let [n_embd, q_dim, kv_dim, _, _] = b.dims;
+        let [n_embd, q_dim, kv_dim, _, n_layers] = b.dims;
         let (n, rows, layer_len) = (nt * n_embd, nt * kv_dim, cap * kv_dim);
         let DecodeWork {
             x,
@@ -1956,6 +2060,24 @@ impl Inner {
                 (layer.gate.rows, n_embd, nt),
             )?;
             self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n)?;
+        }
+        if let Some(h) = head {
+            // The final norm, quantized for the head as the layers' norms
+            // are, then the logits after the new cache rows.
+            let w = self.dev(&h.output);
+            let hq = self.launch_rms_norm_for(
+                &x.slice(..),
+                &self.norm(&h.norm),
+                &mut xn.slice_mut(..),
+                scratch,
+                [w],
+                n_embd,
+                nt,
+                h.eps,
+            )?;
+            let at = n + n_layers * 2 * rows;
+            let logits = &mut out.slice_mut(at..at + nt * h.vocab);
+            self.launch_wq(w, &xn.slice(..), hq, logits, h.vocab, n_embd, nt)?;
         }
         self.stream
             .memcpy_dtod(&x.slice(..n), &mut out.slice_mut(..n))

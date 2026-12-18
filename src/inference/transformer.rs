@@ -190,6 +190,34 @@ pub fn batch_forward(
     start_position: usize,
     prefetcher: &Prefetcher,
 ) -> Result<Vec<Vec<f32>>> {
+    let (hidden, _) = batch_forward_logits(
+        gguf,
+        streamer,
+        layer_cache,
+        kv_cache,
+        token_embeddings,
+        start_position,
+        prefetcher,
+    )?;
+    Ok(hidden)
+}
+
+/// Each token's final hidden state, and its logits if the GPU computed
+/// them.
+pub type HiddenAndLogits = (Vec<Vec<f32>>, Option<Vec<Vec<f32>>>);
+
+/// [`batch_forward`], also returning each token's logits if the GPU
+/// computed them with the layers (see [`decode_on_gpus`]); `None` means
+/// the caller computes them from the hidden states.
+pub fn batch_forward_logits(
+    gguf: &GgufFile,
+    streamer: &SsdStreamer,
+    layer_cache: &mut LayerCache,
+    kv_cache: &mut KvCache,
+    token_embeddings: &[Vec<f32>],
+    start_position: usize,
+    prefetcher: &Prefetcher,
+) -> Result<HiddenAndLogits> {
     let n_tok = token_embeddings.len();
     let n_embd = gguf.n_embd() as usize;
     let n_head = gguf.n_head() as usize;
@@ -205,31 +233,32 @@ pub fn batch_forward(
     let mut first_layer = 0;
     let mut flat: Vec<f32> = token_embeddings.concat();
     if !on_gpu.is_empty() && flat.len() == n_tok * n_embd {
-        let n_gpu = on_gpu.len() as u32;
-        if let Some(layers) = decode_layers(gguf, streamer, n_gpu, n_embd, q_dim, kv_dim) {
-            let shape = DecodeShape {
-                n_head,
-                n_head_kv,
-                head_dim,
-                rope_theta: gguf.rope_freq_base(),
-                eps: RMS_NORM_EPS,
-            };
-            for (gpu, range) in runs(on_gpu) {
-                let (first, end) = (range.start, range.end);
-                // If one declines, the batched path takes over at its layers.
-                if !crate::cuda::CudaGpu::all()[gpu].decode_tokens(
-                    &layers[range],
-                    &shape,
-                    first,
-                    kv_cache,
-                    &mut flat,
-                    n_tok,
-                    start_position,
-                ) {
-                    break;
-                }
-                first_layer = end as u32;
-            }
+        let shape = DecodeShape {
+            n_head,
+            n_head_kv,
+            head_dim,
+            rope_theta: gguf.rope_freq_base(),
+            eps: RMS_NORM_EPS,
+        };
+        // If one declines, the batched path takes over at its layers.
+        let dims = (n_embd, q_dim, kv_dim);
+        let (done, logits) = decode_on_gpus(
+            gguf,
+            streamer,
+            on_gpu,
+            kv_cache,
+            (&mut flat, n_tok, start_position),
+            &shape,
+            dims,
+        );
+        first_layer = done;
+        if let Some(logits) = logits {
+            let hidden = flat.chunks(n_embd).map(<[f32]>::to_vec).collect();
+            let vocab = logits.len() / n_tok;
+            return Ok((
+                hidden,
+                Some(logits.chunks(vocab).map(<[f32]>::to_vec).collect()),
+            ));
         }
     }
     let hidden = if first_layer == 0 {
@@ -237,7 +266,7 @@ pub fn batch_forward(
     } else {
         flat.chunks(n_embd).map(<[f32]>::to_vec).collect()
     };
-    batch_forward_lora(
+    let hidden = batch_forward_lora(
         gguf,
         streamer,
         layer_cache,
@@ -247,7 +276,56 @@ pub fn batch_forward(
         start_position,
         prefetcher,
         None,
-    )
+    )?;
+    Ok((hidden, None))
+}
+
+/// Run `n_tok` tokens (`flat`, token-major, at positions `position..`)
+/// through the layers planned on the GPUs, one round trip per GPU's run of
+/// layers. Returns the first layer left for the CPU: the first one not
+/// planned on a GPU, or the first of a GPU that declined. If the model's
+/// last layer ran on the GPU that keeps the output head, the head ran there
+/// too, in the same round trip, and the tokens' logits (token-major) come
+/// back with it. Plain decoding and the batched check of draft tokens both
+/// come through here, so they compute every token's logits the same way.
+fn decode_on_gpus(
+    gguf: &GgufFile,
+    streamer: &SsdStreamer,
+    on_gpu: &[usize],
+    kv_cache: &mut KvCache,
+    (flat, n_tok, position): (&mut [f32], usize, usize),
+    shape: &DecodeShape,
+    (n_embd, q_dim, kv_dim): (usize, usize, usize),
+) -> (u32, Option<Vec<f32>>) {
+    let n_layers = gguf.n_layers() as usize;
+    let n_gpu = on_gpu.len() as u32;
+    let Some(layers) = decode_layers(gguf, streamer, n_gpu, n_embd, q_dim, kv_dim) else {
+        return (0, None);
+    };
+    let vocab = gguf.vocab_size() as usize;
+    let head = (on_gpu.len() == n_layers)
+        .then(|| crate::inference::output_head::decode_head(gguf, streamer, vocab, n_embd))
+        .flatten();
+    let gpus = crate::cuda::CudaGpu::all();
+    let mut first_layer = 0;
+    for (gpu, range) in runs(on_gpu) {
+        let (first, end) = (range.start, range.end);
+        let layers = &layers[range];
+        let with_head = head.filter(|(_, g)| end == n_layers && g.index() == gpu);
+        if let Some((h, _)) = with_head {
+            let ran = gpus[gpu]
+                .decode_with_head(layers, shape, first, kv_cache, flat, n_tok, position, &h);
+            match ran {
+                Some(logits) => return (end as u32, logits),
+                None => break,
+            }
+        }
+        if !gpus[gpu].decode_tokens(layers, shape, first, kv_cache, flat, n_tok, position) {
+            break;
+        }
+        first_layer = end as u32;
+    }
+    (first_layer, None)
 }
 
 /// The most tokens [`batch_forward`] sends through the GPU layers in one
@@ -1070,7 +1148,9 @@ fn layer_batched(
     weights.out_ffn(&attn, ffn_norm, hidden);
 }
 
-/// Run transformer forward pass (public entry point for speculative decoding)
+/// Run transformer forward pass (public entry point for speculative
+/// decoding); returns the logits if the GPU computed them (see
+/// [`forward_pass`]).
 #[allow(clippy::ptr_arg)]
 pub fn forward_pass_pub(
     gguf: &GgufFile,
@@ -1080,7 +1160,7 @@ pub fn forward_pass_pub(
     hidden_state: &mut Vec<f32>,
     position: usize,
     prefetcher: &Prefetcher,
-) -> Result<()> {
+) -> Result<Option<Vec<f32>>> {
     forward_pass(
         gguf,
         streamer,
@@ -1100,6 +1180,10 @@ pub fn forward_pass_pub(
 /// - Fused SwiGLU FFN (1 dispatch instead of 4)
 /// - Fused residual + RMSNorm
 ///   Falls back to CPU SIMD paths transparently when Metal is unavailable.
+///
+/// Returns the token's logits if every layer ran on the GPUs and the last
+/// one computed the output head too (see [`decode_on_gpus`]); otherwise
+/// `None`, and the caller applies the head to `hidden_state`.
 #[allow(clippy::ptr_arg)]
 fn forward_pass(
     gguf: &GgufFile,
@@ -1110,7 +1194,7 @@ fn forward_pass(
     position: usize,
     prefetcher: &Prefetcher,
     mut lora: Option<&mut LoraManager>,
-) -> Result<()> {
+) -> Result<Option<Vec<f32>>> {
     let n_layers = gguf.n_layers();
     let n_embd = gguf.n_embd() as usize;
     let n_head = gguf.n_head() as usize;
@@ -1138,31 +1222,27 @@ fn forward_pass(
     };
     let mut first_layer = 0;
     if !on_gpu.is_empty() {
-        let n_gpu = on_gpu.len() as u32;
-        if let Some(layers) = decode_layers(gguf, streamer, n_gpu, n_embd, q_dim, kv_dim) {
-            let shape = DecodeShape {
-                n_head,
-                n_head_kv,
-                head_dim,
-                rope_theta,
-                eps: RMS_NORM_EPS,
-            };
-            for (gpu, range) in runs(on_gpu) {
-                let (first, end) = (range.start, range.end);
-                // If one declines, the loop below takes over at its layers.
-                if !crate::cuda::CudaGpu::all()[gpu].decode_token(
-                    &layers[range],
-                    &shape,
-                    first,
-                    kv_cache,
-                    hidden_state,
-                    position,
-                ) {
-                    break;
-                }
-                first_layer = end as u32;
-            }
+        let shape = DecodeShape {
+            n_head,
+            n_head_kv,
+            head_dim,
+            rope_theta,
+            eps: RMS_NORM_EPS,
+        };
+        // If one declines, the loop below takes over at its layers.
+        let (done, logits) = decode_on_gpus(
+            gguf,
+            streamer,
+            on_gpu,
+            kv_cache,
+            (hidden_state, 1, position),
+            &shape,
+            (n_embd, q_dim, kv_dim),
+        );
+        if logits.is_some() {
+            return Ok(logits);
         }
+        first_layer = done;
     }
 
     for layer_idx in first_layer..n_layers {
@@ -1301,7 +1381,7 @@ fn forward_pass(
         prefetcher.on_layer_done(layer_idx, streamer, gguf);
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// Detect MoE configuration from GGUF metadata
@@ -1576,13 +1656,17 @@ pub fn generate(
     // Generation phase (decode). The output head is loaded once, not per token.
     let head = OutputHead::load(gguf, streamer, vocab_size, n_embd);
     let decode_start = Instant::now();
+    // Logits the GPU computed with the last token's layers, if it did.
+    let mut ready: Option<Vec<f32>> = None;
     for pos in tokens.len()..tokens.len() + config.max_tokens {
         if kv_cache.is_full() {
             info!("KV cache full at seq_len={}, stopping", pos);
             break;
         }
 
-        let mut logits = head.logits(&hidden_state, MetalCompute::shared());
+        let mut logits = ready
+            .take()
+            .unwrap_or_else(|| head.logits(&hidden_state, MetalCompute::shared()));
 
         // Apply grammar constraints to logits
         if let Some(ref acceptor) = grammar_state {
@@ -1614,7 +1698,7 @@ pub fn generate(
             }
         }
 
-        forward_pass(
+        ready = forward_pass(
             gguf,
             streamer,
             layer_cache,
@@ -1689,6 +1773,8 @@ pub struct StreamingGenerator<'a> {
     done: bool,
     /// Loaded on the first token, then reused.
     head: Option<OutputHead<'a>>,
+    /// Logits the GPU computed with the last token's layers, if it did.
+    ready: Option<Vec<f32>>,
 }
 
 impl<'a> StreamingGenerator<'a> {
@@ -1706,10 +1792,15 @@ impl<'a> StreamingGenerator<'a> {
         let n_embd = self.gguf.n_embd() as usize;
         let vocab_size = self.gguf.vocab_size() as usize;
 
-        let head = self
-            .head
-            .get_or_insert_with(|| OutputHead::load(self.gguf, self.streamer, vocab_size, n_embd));
-        let logits = head.logits(&self.hidden_state, MetalCompute::shared());
+        let logits = match self.ready.take() {
+            Some(logits) => logits,
+            None => self
+                .head
+                .get_or_insert_with(|| {
+                    OutputHead::load(self.gguf, self.streamer, vocab_size, n_embd)
+                })
+                .logits(&self.hidden_state, MetalCompute::shared()),
+        };
 
         let token_id = self.sampler.sample(&logits);
 
@@ -1730,7 +1821,7 @@ impl<'a> StreamingGenerator<'a> {
             }
         }
 
-        forward_pass(
+        self.ready = forward_pass(
             self.gguf,
             self.streamer,
             self.layer_cache,
@@ -1891,6 +1982,7 @@ pub fn generate_streaming<'a>(
         remaining: config.max_tokens,
         done: false,
         head: None,
+        ready: None,
     })
 }
 
@@ -2520,11 +2612,11 @@ mod tests {
         // The single tokens after the first replayed the captured decode,
         // at later positions and with longer caches.
         assert!(
-            six_kv.parts_mut(cuda.index()).1.graphed(1),
+            six_kv.parts_mut(cuda.index()).1.graphed(1, false),
             "no graph captured"
         );
         assert!(
-            three_kv.parts_mut(cuda.index()).1.graphed(2),
+            three_kv.parts_mut(cuda.index()).1.graphed(2, false),
             "no graph captured"
         );
         assert_eq!(one, three, "one call of six vs three of two");
@@ -2535,6 +2627,89 @@ mod tests {
             assert_eq!(a.values, b.values, "layer {l} V");
             assert_eq!(a.keys, c.keys, "layer {l} K, single tokens");
             assert_eq!(a.values, c.values, "layer {l} V, single tokens");
+        }
+
+        // With the output head in the same call: the same hidden states,
+        // logits close to the CPU head's on them, and one call of six the
+        // same as six single tokens, bit for bit (plain decoding and the
+        // check of draft tokens get the same logits).
+        let vocab = 1000;
+        let out_w = random_quant_matrix(GgmlType::Q6K, vocab, n_embd, 900);
+        let norm_w = data(n_embd, 901);
+        let norm_b: Vec<u8> = norm_w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let head = crate::cuda::DecodeHead {
+            norm: QMatrix {
+                data: &norm_b,
+                dtype: GgmlType::F32,
+                rows: 1,
+                cols: n_embd,
+            },
+            output: QMatrix {
+                data: &out_w,
+                dtype: GgmlType::Q6K,
+                rows: vocab,
+                cols: n_embd,
+            },
+            eps: RMS_NORM_EPS,
+        };
+        let out_dec =
+            crate::model::dequant::dequantize(&out_w, GgmlType::Q6K, vocab * n_embd).unwrap();
+        let cpu_head = |h: &[f32]| {
+            let mut x = h.to_vec();
+            crate::metal::compute::rmsnorm_f32_fast(&mut x, &norm_w, RMS_NORM_EPS);
+            crate::metal::compute::matvec_f32_simd(&out_dec, &x, vocab, n_embd)
+        };
+        let (mut one_kv, mut six_kv) = (new_cache(), new_cache());
+        // Not resident yet: the layers run, the head doesn't.
+        let mut h = tokens(32_000, 1).concat();
+        let mut probe_kv = new_cache();
+        cpu_step(&mut probe_kv, &mut tokens(30_000, 30), 0);
+        let ran = cuda.decode_with_head(&layers, &shape, 0, &mut probe_kv, &mut h, 1, 30, &head);
+        assert!(
+            matches!(ran, Some(None)),
+            "a head not in VRAM is not uploaded"
+        );
+        assert!(cuda.ensure_resident(&[head.output]));
+        for kv in [&mut one_kv, &mut six_kv] {
+            let mut h = tokens(30_000, 30);
+            cpu_step(kv, &mut h, 0);
+        }
+        let mut hidden_one = xs.clone();
+        let logits_one = cuda
+            .decode_with_head(
+                &layers,
+                &shape,
+                0,
+                &mut one_kv,
+                &mut hidden_one,
+                6,
+                30,
+                &head,
+            )
+            .expect("layers declined")
+            .expect("head not run");
+        assert_eq!(hidden_one, one, "hidden states with and without the head");
+        let mut logits_six = Vec::new();
+        for (i, x) in xs.chunks(n_embd).enumerate() {
+            let mut h = x.to_vec();
+            let ran =
+                cuda.decode_with_head(&layers, &shape, 0, &mut six_kv, &mut h, 1, 30 + i, &head);
+            logits_six.extend(ran.expect("layers declined").expect("head not run"));
+        }
+        assert_eq!(
+            logits_one, logits_six,
+            "head: one call of six vs six single tokens"
+        );
+        assert!(
+            six_kv.parts_mut(cuda.index()).1.graphed(1, true),
+            "no graph with the head"
+        );
+        for (t, h) in hidden_one.chunks(n_embd).enumerate() {
+            close(
+                &format!("head logits {t}"),
+                &logits_one[t * vocab..(t + 1) * vocab],
+                &cpu_head(h),
+            );
         }
 
         let mut too_long = vec![0.0; 2 * n_embd];
