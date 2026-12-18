@@ -119,6 +119,27 @@ impl DecodeLayer<'_> {
     }
 }
 
+/// A Llama-style model's output head, for [`CudaGpu::decode_with_head`]:
+/// the final RMSNorm (an F32 tensor of one row of `n_embd`) and the
+/// vocabulary projection.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeHead<'a> {
+    pub norm: QMatrix<'a>,
+    pub output: QMatrix<'a>,
+    pub eps: f32,
+}
+
+impl DecodeHead<'_> {
+    /// Whether the shapes fit a model with `n_embd` dimensions.
+    pub fn fits(&self, n_embd: usize) -> bool {
+        (self.norm.rows, self.norm.cols) == (1, n_embd)
+            && self.norm.dtype == GgmlType::F32
+            && self.norm.is_well_formed()
+            && self.output.cols == n_embd
+            && self.output.is_well_formed()
+    }
+}
+
 /// The attention settings [`CudaGpu::decode_token`] needs.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeShape {
@@ -371,6 +392,20 @@ mod stub {
             _: usize,
         ) -> bool {
             false
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_with_head(
+            &self,
+            _: &[super::DecodeLayer],
+            _: &super::DecodeShape,
+            _: usize,
+            _: &mut crate::inference::kv_cache::KvCache,
+            _: &mut [f32],
+            _: usize,
+            _: usize,
+            _: &super::DecodeHead,
+        ) -> Option<Option<Vec<f32>>> {
+            None
         }
         #[allow(clippy::too_many_arguments)]
         pub fn gemma4_decode(

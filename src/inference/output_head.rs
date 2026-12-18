@@ -13,7 +13,7 @@
 //! before the head is loaded, so with several GPUs that is often not the
 //! first one.
 
-use crate::cuda::CudaGpu;
+use crate::cuda::{CudaGpu, DecodeHead};
 use crate::inference::qmatmul::{project_cpu, QMat};
 use crate::inference::qwen3next::place_output;
 use crate::metal::compute::{
@@ -68,6 +68,43 @@ fn gpu_weight<'a>(
     })?;
     Some(Weight::Gpu(m, gpu))
 }
+
+/// The head for the GPU decode ([`CudaGpu::decode_with_head`]), and the
+/// GPU it is kept on: `None` if it isn't kept in VRAM or has no F32 norm.
+/// The decode computes what [`OutputHead::logits`] does, with the norm's
+/// output rounded to int8 as for every other matrix there.
+pub fn decode_head<'a>(
+    gguf: &GgufFile,
+    streamer: &'a SsdStreamer,
+    vocab_size: usize,
+    n_embd: usize,
+) -> Option<(DecodeHead<'a>, &'static CudaGpu)> {
+    let t = gguf
+        .find_tensor("output.weight")
+        .or_else(|| gguf.find_tensor("token_embd.weight"))?;
+    let Weight::Gpu(m, gpu) = gpu_weight(streamer, t, vocab_size, n_embd)? else {
+        return None;
+    };
+    let nt = gguf.find_tensor("output_norm.weight")?;
+    if nt.dimensions != [n_embd as u64] || nt.dtype != GgmlType::F32 {
+        return None;
+    }
+    let norm = crate::cuda::QMatrix {
+        data: streamer.tensor_bytes(nt).ok()?,
+        dtype: GgmlType::F32,
+        rows: 1,
+        cols: n_embd,
+    };
+    let head = DecodeHead {
+        norm,
+        output: m.gpu(),
+        eps: NORM_EPS,
+    };
+    Some((head, gpu))
+}
+
+/// Epsilon of the final RMSNorm.
+const NORM_EPS: f32 = 1e-5;
 
 impl<'a> OutputHead<'a> {
     pub fn load(
@@ -161,7 +198,7 @@ impl<'a> OutputHead<'a> {
             (Weight::Quantized(raw, dtype), norm) => {
                 let mut x = hidden.to_vec();
                 if let Some(nw) = norm {
-                    rmsnorm_f32_fast(&mut x, nw, 1e-5);
+                    rmsnorm_f32_fast(&mut x, nw, NORM_EPS);
                 }
                 let y = match compute {
                     Some(c) => c.matvec_quantized(raw, &x, vocab, n_embd, *dtype),
@@ -175,7 +212,7 @@ impl<'a> OutputHead<'a> {
             (Weight::Gpu(m, gpu), norm) => {
                 let mut x = hidden.to_vec();
                 if let Some(nw) = norm {
-                    rmsnorm_f32_fast(&mut x, nw, 1e-5);
+                    rmsnorm_f32_fast(&mut x, nw, NORM_EPS);
                 }
                 gpu.project_q(&[m.gpu()], &x, 1)
                     .map_or_else(|| project_cpu(&[*m], &x, 1), Ok)

@@ -152,8 +152,8 @@ fn forward_single(
     let mut hidden_state =
         crate::inference::transformer::embed_token(gguf, streamer, token_id, n_embd);
 
-    // Run through all layers
-    crate::inference::transformer::forward_pass_pub(
+    // Run through all layers; the GPU may have applied the head too.
+    let ready = crate::inference::transformer::forward_pass_pub(
         gguf,
         streamer,
         layer_cache,
@@ -164,16 +164,18 @@ fn forward_single(
     )?;
 
     // Project to logits (weights in VRAM or read from the mmap; no per-token copy)
-    let logits =
+    let logits = ready.unwrap_or_else(|| {
         crate::inference::output_head::OutputHead::streaming(gguf, streamer, vocab_size, n_embd)
-            .logits(&hidden_state, crate::metal::compute::MetalCompute::shared());
+            .logits(&hidden_state, crate::metal::compute::MetalCompute::shared())
+    });
 
     Ok((logits, hidden_state))
 }
 
 /// Run `tokens` through a model in one batch at positions `position..`, and
 /// return each one's logits: one pass for the target to check every draft
-/// token, instead of one pass per token.
+/// token, instead of one pass per token. They are computed as decoding the
+/// tokens one at a time computes them (`transformer::decode_on_gpus`).
 fn forward_batch(
     gguf: &GgufFile,
     streamer: &SsdStreamer,
@@ -183,16 +185,23 @@ fn forward_batch(
     position: usize,
     prefetcher: &Prefetcher,
 ) -> Result<Vec<Vec<f32>>> {
-    let hidden = prefill(
+    let n_embd = gguf.n_embd() as usize;
+    let embeddings: Vec<Vec<f32>> = tokens
+        .iter()
+        .map(|&t| crate::inference::transformer::embed_token(gguf, streamer, t, n_embd))
+        .collect();
+    let (hidden, ready) = crate::inference::transformer::batch_forward_logits(
         gguf,
         streamer,
         layer_cache,
         kv_cache,
-        tokens,
+        &embeddings,
         position,
         prefetcher,
     )?;
-    let n_embd = gguf.n_embd() as usize;
+    if let Some(logits) = ready {
+        return Ok(logits);
+    }
     let head = crate::inference::output_head::OutputHead::streaming(
         gguf,
         streamer,

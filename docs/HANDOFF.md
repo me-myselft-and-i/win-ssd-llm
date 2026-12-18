@@ -33,6 +33,13 @@ Done 2026-12-17 evening while the user was away, on a branch made from `feat/mul
   - Same text with `SSD_LLM_CUDA_DEVICE=0,0` and with `--gpu-layers 12`.
 - Checks: fmt, clippy (with and without cuda) clean; tests 570 / 570 (`0,0`) / 548 pass. The test asserts that graphs were captured and that replays are bit-exact.
 - Not yet merged into `feat/multi-gpu`; decide whether it goes into that PR or its own.
+- **Second commit (2026-12-18): the output head in the graph.**
+  - `CudaGpu::decode_with_head` runs the final norm and the vocabulary projection in the same graph, when every layer runs on the GPU that keeps the head.
+  - `transformer::decode_on_gpus` is the one GPU-layers helper for both `forward_pass` and `batch_forward_logits`; it returns the logits when the head ran.
+  - The run loop, `StreamingGenerator` and speculative decoding use those logits, and otherwise fall back to `OutputHead::logits`.
+  - Results: plain decoding +1–2%; speculative decoding with K3 6–10% faster on 3 of 4 prompts.
+  - Speculative output equals normal output: 24/24 (Llama 2 and Mistral targets).
+  - All test suites pass; clippy and fmt are clean.
 
 ## What the branch contains
 
@@ -75,7 +82,7 @@ Done 2026-12-17 evening while the user was away, on a branch made from `feat/mul
 2. Open the PR for `feat/multi-gpu`. Delete this file first.
 3. Optional speed work:
    - ~~Capture the Llama-family decode in a CUDA graph~~: done on `feat/llama-cuda-graph` (see above).
-   - The output head is still separate launches plus a download per token. It could join the graph.
+   - ~~The output head in the graph~~: done on `feat/llama-cuda-graph` (see below).
    - Try a draft that matches the target better: a base TinyLlama rather than the Chat model, or a same-family draft.
 4. RAM plan (`docs/ram-utilization-plan.md`): items 1–3 are done (3 is opt-in). Items 4 (preload/keep the model in RAM), 5 (remember conversations) and 6 (several models in one server) remain.
 
