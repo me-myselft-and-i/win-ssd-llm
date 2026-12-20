@@ -73,6 +73,7 @@
 - **Output head loaded once per generation, not once per token.** `src/inference/output_head.rs` keeps the vocabulary projection as f32 when it fits in a quarter of the memory budget; otherwise it reads the quantized weights from the mmap and decodes them during the matvec. Speculative decoding uses the zero-copy variant.
 - **Token embeddings read one row at a time** from the mmap instead of dequantizing the whole embedding table per token (generation, prefill, speculative decoding, perplexity).
 - Metal and GPU contexts are created once per process (`MetalCompute::shared()`, `MetalGpu::shared()`) instead of once per forward pass, which recompiled every shader for each token on macOS.
+- **A draft model must have the same vocabulary as the model** (`run` and `serve`). One with a different vocabulary used to be accepted with a warning, and only the tokens both models have could then be produced, so the text was not the model's. It is now refused with an error naming both sizes.
 - **`--draft-ahead` defaults to 3** (was 5) for `run` and `serve`, and in the config file. It did best on every prompt tested (see Performance).
 
 ### Removed

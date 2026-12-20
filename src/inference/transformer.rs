@@ -330,7 +330,7 @@ fn decode_on_gpus(
 
 /// The most tokens [`batch_forward`] sends through the GPU layers in one
 /// call; more take the prefill path.
-const GPU_BATCH_MAX: usize = 16;
+pub const GPU_BATCH_MAX: usize = 16;
 
 #[allow(clippy::too_many_arguments)]
 /// Run `hidden`, the tokens' states before layer `first_layer`, through that

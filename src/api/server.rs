@@ -101,13 +101,7 @@ struct DraftModel {
 fn load_draft(path: &std::path::Path, target: &GgufFile, budget: usize) -> Result<DraftModel> {
     let gguf = GgufFile::open(path).with_context(|| format!("draft model {}", path.display()))?;
     crate::inference::check_arch(gguf.architecture(), false).context("draft model")?;
-    if gguf.vocab_size() != target.vocab_size() {
-        warn!(
-            "The draft model's vocabulary ({} tokens) differs from the model's ({}): few drafts will be accepted",
-            gguf.vocab_size(),
-            target.vocab_size()
-        );
-    }
+    crate::inference::speculative::check_vocab(target, &gguf).context("draft model")?;
     Ok(DraftModel {
         streamer: SsdStreamer::new(path, budget / 4)?,
         cache: LayerCache::new(budget / 4),

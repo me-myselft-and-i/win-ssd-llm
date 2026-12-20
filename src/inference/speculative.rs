@@ -175,7 +175,9 @@ fn forward_single(
 /// Run `tokens` through a model in one batch at positions `position..`, and
 /// return each one's logits: one pass for the target to check every draft
 /// token, instead of one pass per token. They are computed as decoding the
-/// tokens one at a time computes them (`transformer::decode_on_gpus`).
+/// tokens one at a time computes them (`transformer::decode_on_gpus`), in
+/// passes of at most `GPU_BATCH_MAX` tokens: a longer batch would take the
+/// prefill path, whose numbers differ slightly.
 fn forward_batch(
     gguf: &GgufFile,
     streamer: &SsdStreamer,
@@ -185,31 +187,38 @@ fn forward_batch(
     position: usize,
     prefetcher: &Prefetcher,
 ) -> Result<Vec<Vec<f32>>> {
+    use crate::inference::transformer::{batch_forward_logits, embed_token, GPU_BATCH_MAX};
     let n_embd = gguf.n_embd() as usize;
-    let embeddings: Vec<Vec<f32>> = tokens
-        .iter()
-        .map(|&t| crate::inference::transformer::embed_token(gguf, streamer, t, n_embd))
-        .collect();
-    let (hidden, ready) = crate::inference::transformer::batch_forward_logits(
-        gguf,
-        streamer,
-        layer_cache,
-        kv_cache,
-        &embeddings,
-        position,
-        prefetcher,
-    )?;
-    if let Some(logits) = ready {
-        return Ok(logits);
+    let mut out = Vec::with_capacity(tokens.len());
+    for (i, chunk) in tokens.chunks(GPU_BATCH_MAX).enumerate() {
+        let embeddings: Vec<Vec<f32>> = chunk
+            .iter()
+            .map(|&t| embed_token(gguf, streamer, t, n_embd))
+            .collect();
+        let at = position + i * GPU_BATCH_MAX;
+        let (hidden, ready) = batch_forward_logits(
+            gguf,
+            streamer,
+            layer_cache,
+            kv_cache,
+            &embeddings,
+            at,
+            prefetcher,
+        )?;
+        if let Some(logits) = ready {
+            out.extend(logits);
+            continue;
+        }
+        let head = crate::inference::output_head::OutputHead::streaming(
+            gguf,
+            streamer,
+            gguf.vocab_size() as usize,
+            n_embd,
+        );
+        let compute = crate::metal::compute::MetalCompute::shared();
+        out.extend(hidden.iter().map(|h| head.logits(h, compute)));
     }
-    let head = crate::inference::output_head::OutputHead::streaming(
-        gguf,
-        streamer,
-        gguf.vocab_size() as usize,
-        n_embd,
-    );
-    let compute = crate::metal::compute::MetalCompute::shared();
-    Ok(hidden.iter().map(|h| head.logits(h, compute)).collect())
+    Ok(out)
 }
 
 /// Run `tokens` through a model in one batch at positions `position..`,
@@ -336,6 +345,20 @@ fn logits_to_probs(logits: &[f32], f: &ProbFilter) -> Vec<f32> {
     probs
 }
 
+/// Refuse a draft model whose vocabulary differs from the target's: only
+/// the tokens both have could be produced, so the text would not be the
+/// target's.
+pub fn check_vocab(target: &GgufFile, draft: &GgufFile) -> Result<()> {
+    let (t, d) = (target.vocab_size(), draft.vocab_size());
+    if t != d {
+        bail!(
+            "the draft model's vocabulary ({d} tokens) differs from the model's ({t}); \
+             speculative decoding needs a draft model with the same tokenizer"
+        );
+    }
+    Ok(())
+}
+
 /// Sample from a probability distribution
 fn sample_from_probs(probs: &[f32], rng: &mut XorShift64) -> u32 {
     let r = rng.next_f32();
@@ -418,13 +441,7 @@ pub fn generate_speculative(
         bail!("Invalid model dimensions");
     }
 
-    // Vocab sizes should match (same tokenizer family)
-    if t_vocab_size != d_vocab_size {
-        info!(
-            "Warning: vocab size mismatch (target={}, draft={}), using min",
-            t_vocab_size, d_vocab_size
-        );
-    }
+    check_vocab(target_gguf, draft_gguf)?;
     let vocab_size = t_vocab_size.min(d_vocab_size);
 
     info!(
@@ -1107,7 +1124,8 @@ pub fn generate_speculative_streaming<'a>(
     let d_head_dim = d_n_embd / d_n_head;
     let d_n_ctx = draft_gguf.n_ctx() as usize;
 
-    let vocab_size = (target_gguf.vocab_size() as usize).min(draft_gguf.vocab_size() as usize);
+    check_vocab(target_gguf, draft_gguf)?;
+    let vocab_size = target_gguf.vocab_size() as usize;
 
     let target_prefetcher = Prefetcher::new(PrefetchStrategy::LookAhead(2));
     let draft_prefetcher = Prefetcher::new(PrefetchStrategy::LookAhead(2));
