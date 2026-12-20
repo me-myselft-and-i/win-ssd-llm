@@ -10,6 +10,20 @@ __device__ __forceinline__ float h2f(unsigned short h) {
     return f;
 }
 
+// Sum of the four signed byte products of a and b, plus c. __dp4a exists from
+// compute capability 6.1; older GPUs compute the same integer sum byte by byte
+// (SSD_LLM_DP4A_FALLBACK forces that, for the tests).
+__device__ __forceinline__ int dp4a(int a, int b, int c) {
+#if __CUDA_ARCH__ >= 610 && !defined(SSD_LLM_DP4A_FALLBACK)
+    return __dp4a(a, b, c);
+#else
+    #pragma unroll
+    for (int i = 0; i < 32; i += 8)
+        c += (int)(signed char)(a >> i) * (int)(signed char)(b >> i);
+    return c;
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
@@ -695,13 +709,13 @@ __device__ __forceinline__ void qmmq(const u8* __restrict__ W, const signed char
             // 8-byte aligned: in_dim % 32 == 0 and e % 8 == 0.
             x[t] = *reinterpret_cast<const int2*>(xq + (size_t)tt * in_dim + e);
             d[t] = xd[(size_t)tt * nblk + (e >> 5)];
-            if (Q::MIN) xs[t] = __dp4a(0x01010101, x[t].y, __dp4a(0x01010101, x[t].x, 0));
+            if (Q::MIN) xs[t] = dp4a(0x01010101, x[t].y, dp4a(0x01010101, x[t].x, 0));
         }
         #pragma unroll
         for (int r = 0; r < R; r++) {
             #pragma unroll
             for (int t = 0; t < TT; t++) {
-                int dot = __dp4a(v1[r], x[t].y, __dp4a(v0[r], x[t].x, 0));
+                int dot = dp4a(v1[r], x[t].y, dp4a(v0[r], x[t].x, 0));
                 // Explicit roundings: the same in every tile size, so one
                 // token's result does not depend on the tokens beside it.
                 if (Q::MIN)
@@ -771,8 +785,8 @@ __device__ __forceinline__ void qmmq_q4k(const u8* __restrict__ W,
             const float* dp = xd + (size_t)tt * nblk + (e >> 5);
             d0[t] = dp[0];
             d1[t] = dp[1];
-            s0[t] = __dp4a(0x01010101, x0[t].y, __dp4a(0x01010101, x0[t].x, 0));
-            s1[t] = __dp4a(0x01010101, x1[t].y, __dp4a(0x01010101, x1[t].x, 0));
+            s0[t] = dp4a(0x01010101, x0[t].y, dp4a(0x01010101, x0[t].x, 0));
+            s1[t] = dp4a(0x01010101, x1[t].y, dp4a(0x01010101, x1[t].x, 0));
         }
         #pragma unroll
         for (int r = 0; r < R; r++) {
@@ -783,8 +797,8 @@ __device__ __forceinline__ void qmmq_q4k(const u8* __restrict__ W,
             int h0 = (lo >> 4) & 0x0F0F0F0F, h1 = (hi >> 4) & 0x0F0F0F0F;
             #pragma unroll
             for (int t = 0; t < TT; t++) {
-                int dl = __dp4a(l1, x0[t].y, __dp4a(l0, x0[t].x, 0));
-                int dh = __dp4a(h1, x1[t].y, __dp4a(h0, x1[t].x, 0));
+                int dl = dp4a(l1, x0[t].y, dp4a(l0, x0[t].x, 0));
+                int dh = dp4a(h1, x1[t].y, dp4a(h0, x1[t].x, 0));
                 acc[r][t] = mmq_acc(acc[r][t], d0[t], sc0, mn0, dl, s0[t]);
                 acc[r][t] = mmq_acc(acc[r][t], d1[t], sc1, mn1, dh, s1[t]);
             }

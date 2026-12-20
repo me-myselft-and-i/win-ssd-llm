@@ -1464,7 +1464,8 @@ pub(super) fn gpu_for(planned: GpuSlot, ms: &[QMat]) -> GpuSlot {
 
 /// Put the output head on the first GPU with room for it, if any.
 pub(super) fn place_output(output: QMat) -> GpuSlot {
-    if !crate::cuda::has_quant_kernel(output.dtype) {
+    // `--gpu-layers 0` keeps the whole model on the CPU, the head too.
+    if !crate::cuda::has_quant_kernel(output.dtype) || crate::cuda::gpu_layer_limit() == Some(0) {
         return None;
     }
     crate::cuda::place(&[output.gpu()])

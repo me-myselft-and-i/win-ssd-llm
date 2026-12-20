@@ -19,6 +19,7 @@ use crate::inference::chat_template::{format_chat, ChatTemplateFormat};
 use crate::inference::qwen3next;
 use crate::inference::sampler::Sampler;
 use crate::inference::speculative::{self, SpeculativeConfig, SpeculativeStreamingGenerator};
+use crate::inference::tokenizer::SimpleTokenizer;
 use crate::inference::transformer::{self, GenerationResult, InferenceConfig};
 use crate::model::cache::LayerCache;
 use crate::model::gguf::GgufFile;
@@ -94,6 +95,8 @@ struct DraftModel {
     gguf: GgufFile,
     streamer: SsdStreamer,
     cache: LayerCache,
+    /// To count a prompt's tokens against the draft's context.
+    tokenizer: SimpleTokenizer,
 }
 
 /// Load the draft model at `path` with a quarter of the memory budget, as `run`
@@ -105,6 +108,7 @@ fn load_draft(path: &std::path::Path, target: &GgufFile, budget: usize) -> Resul
     Ok(DraftModel {
         streamer: SsdStreamer::new(path, budget / 4)?,
         cache: LayerCache::new(budget / 4),
+        tokenizer: SimpleTokenizer::from_gguf(&gguf),
         gguf,
     })
 }
@@ -127,9 +131,17 @@ impl ModelContext {
     /// draft model and the request only asks for what speculative decoding
     /// supports: temperature, top-k, top-p and a token limit. Anything else
     /// (penalties, grammar, Mirostat, min-p, tail-free sampling, a seed) uses
-    /// the model alone.
-    fn speculative(&self, engine: &Engine, config: &InferenceConfig) -> Option<SpeculativeConfig> {
-        if engine.draft.is_none() || self.qwen.is_some() {
+    /// the model alone, and so does a request that would not fit in the
+    /// draft model's context (speculative decoding stops when either
+    /// model's cache is full).
+    fn speculative(
+        &self,
+        engine: &Engine,
+        prompt: &str,
+        config: &InferenceConfig,
+    ) -> Option<SpeculativeConfig> {
+        let draft = engine.draft.as_ref()?;
+        if self.qwen.is_some() {
             return None;
         }
         let plain = config.repetition_penalty == 1.0
@@ -142,6 +154,14 @@ impl ModelContext {
             && config.seed.is_none();
         if !plain {
             info!("Request uses sampling options speculative decoding lacks: no draft model");
+            return None;
+        }
+        // The prompt, the reply, and the drafts the last round may add.
+        let need = (draft.tokenizer.encode(prompt).len() + self.draft_ahead.max(1) * 3 + 1)
+            .saturating_add(config.max_tokens);
+        let room = draft.gguf.n_ctx() as usize;
+        if need > room {
+            info!("Request needs {need} tokens, more than the draft model's context ({room}): no draft model");
             return None;
         }
         Some(SpeculativeConfig {
@@ -161,7 +181,7 @@ impl ModelContext {
         prompt: &str,
         config: &InferenceConfig,
     ) -> Result<GenerationResult> {
-        if let Some(spec) = self.speculative(engine, config) {
+        if let Some(spec) = self.speculative(engine, prompt, config) {
             let Engine {
                 streamer,
                 cache,
@@ -231,7 +251,7 @@ impl ModelContext {
         config: &InferenceConfig,
         sampler: &'c Sampler,
     ) -> Result<TokenStream<'c>> {
-        if let Some(spec) = self.speculative(engine, config) {
+        if let Some(spec) = self.speculative(engine, prompt, config) {
             let Engine {
                 streamer,
                 cache,

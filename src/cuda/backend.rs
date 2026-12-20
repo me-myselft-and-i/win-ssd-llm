@@ -2815,6 +2815,68 @@ mod tests {
         }
     }
 
+    /// GPUs before compute capability 6.1 have no `__dp4a`: the kernels
+    /// must still compile there, and the byte-by-byte `dp4a` they use
+    /// instead must give the same integers.
+    #[test]
+    fn test_cuda_dp4a_fallback_matches() {
+        use cudarc::nvrtc::Ptx;
+        let Some(g) = gpu() else { return };
+        let (major, minor) = g.compute_capability;
+        let sm = format!("sm_{major}{minor}");
+        let fallback_src = |src: &str| format!("#define SSD_LLM_DP4A_FALLBACK\n{src}");
+        // Every kernel compiles without __dp4a.
+        compile_cubin(&fallback_src(KERNELS), &sm).expect("kernels without __dp4a");
+
+        // The helper alone, both ways, on the same inputs.
+        let start = KERNELS.find("__device__ __forceinline__ int dp4a").unwrap();
+        let end = start + KERNELS[start..].find("#endif").unwrap();
+        let end = end + KERNELS[end..].find('}').unwrap() + 1;
+        let src = format!(
+            "{}\nextern \"C\" __global__ void dp4a_check(const int* a, const int* b, \
+             int* out, int n) {{ int i = blockIdx.x * blockDim.x + threadIdx.x; \
+             if (i < n) out[i] = dp4a(a[i], b[i], i - n / 2); }}",
+            &KERNELS[start..end]
+        );
+        let n = 4096usize;
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as i32
+        };
+        let a: Vec<i32> = (0..n).map(|_| next()).collect();
+        let b: Vec<i32> = (0..n).map(|_| next()).collect();
+        let want: Vec<i32> = (0..n)
+            .map(|i| {
+                let (x, y) = (a[i].to_le_bytes(), b[i].to_le_bytes());
+                (0..4).fold(i as i32 - n as i32 / 2, |c, k| {
+                    c + (x[k] as i8 as i32) * (y[k] as i8 as i32)
+                })
+            })
+            .collect();
+        let inner = g.inner.lock().unwrap();
+        for fallback in [false, true] {
+            let src = if fallback {
+                fallback_src(&src)
+            } else {
+                src.clone()
+            };
+            let bin = compile_cubin(&src, &sm).unwrap();
+            let module = inner.ctx.load_module(Ptx::from_binary(bin)).unwrap();
+            let f = module.load_function("dp4a_check").unwrap();
+            let st = &inner.stream;
+            let (da, db) = (st.clone_htod(&a).unwrap(), st.clone_htod(&b).unwrap());
+            let mut out = st.alloc_zeros::<i32>(n).unwrap();
+            let n_arg = n as i32;
+            let mut l = st.launch_builder(&f);
+            l.arg(&da).arg(&db).arg(&mut out).arg(&n_arg);
+            unsafe { l.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
+            assert_eq!(st.clone_dtoh(&out).unwrap(), want, "fallback: {fallback}");
+        }
+    }
+
     #[test]
     fn test_cuda_matvec_matches_cpu_vectorized_and_scalar_paths() {
         let Some(g) = gpu() else { return };

@@ -472,7 +472,16 @@ impl<'a> Gemma4<'a> {
                 gpu = Some((only, weights));
             }
             print_gpu_split(&placed, layers.len());
-            output_gpu = place_output(output);
+            // The whole-token decode computes the head on its GPU: put it
+            // there if it fits, else on the first GPU with room.
+            output_gpu = gpu
+                .as_ref()
+                .map(|&(only, _)| only)
+                .filter(|g| {
+                    crate::cuda::has_quant_kernel(output.dtype)
+                        && g.ensure_resident(&[output.gpu()])
+                })
+                .or_else(|| place_output(output));
         }
 
         Ok(Self {
