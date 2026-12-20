@@ -340,14 +340,20 @@ fn logits_to_probs(logits: &[f32], f: &ProbFilter) -> Vec<f32> {
 fn sample_from_probs(probs: &[f32], rng: &mut XorShift64) -> u32 {
     let r = rng.next_f32();
     let mut cumulative = 0.0f32;
+    // Rounding can leave r above the sum: fall back to the last token that
+    // has any probability, not to one that top-k or top-p removed.
+    let mut last = probs.len().saturating_sub(1);
     for (i, &p) in probs.iter().enumerate() {
+        if p <= 0.0 {
+            continue;
+        }
         cumulative += p;
-        // r can be 0: never pick a token with no probability.
-        if p > 0.0 && r <= cumulative {
+        last = i;
+        if r <= cumulative {
             return i as u32;
         }
     }
-    (probs.len() - 1) as u32
+    last as u32
 }
 
 /// Simple RNG for speculative decoding acceptance checks
@@ -826,6 +832,8 @@ pub struct SpeculativeStreamingGenerator<'a> {
     prefill_len: usize,
     remaining: usize,
     done: bool,
+    /// The target chose to end the text: hand out what is buffered, then stop.
+    ended: bool,
     // Buffer for tokens accepted in a single speculation round
     pending_tokens: Vec<u32>,
     pending_idx: usize,
@@ -852,7 +860,7 @@ impl<'a> SpeculativeStreamingGenerator<'a> {
             return Ok(Some(self.tokenizer.decode_token(token_id)));
         }
 
-        if self.remaining == 0 {
+        if self.remaining == 0 || self.ended {
             self.done = true;
             return Ok(None);
         }
@@ -1009,6 +1017,8 @@ impl<'a> SpeculativeStreamingGenerator<'a> {
                 let resampled = sample_from_probs(&adjusted, &mut self.rng);
                 if resampled != self.tokenizer.eos_id && resampled != 0 {
                     self.pending_tokens.push(resampled);
+                } else {
+                    self.ended = true;
                 }
                 break;
             }
@@ -1023,6 +1033,8 @@ impl<'a> SpeculativeStreamingGenerator<'a> {
             let bonus = sample_from_probs(&last_probs, &mut self.rng);
             if bonus != self.tokenizer.eos_id && bonus != 0 {
                 self.pending_tokens.push(bonus);
+            } else {
+                self.ended = true;
             }
         }
 
@@ -1160,6 +1172,7 @@ pub fn generate_speculative_streaming<'a>(
         // `first` is handed out before any round.
         remaining: config.max_tokens.saturating_sub(1),
         done,
+        ended: false,
         pending_tokens: vec![first],
         pending_idx: 0,
         last_token: first,
@@ -1260,6 +1273,17 @@ mod tests {
         // With prob=1.0 at index 2, should always return 2
         for _ in 0..100 {
             assert_eq!(sample_from_probs(&probs, &mut rng), 2);
+        }
+    }
+
+    #[test]
+    fn test_sample_from_probs_never_picks_filtered_token() {
+        // Sums to 0.6, so r is above the sum about 40% of the time.
+        let probs = vec![0.3, 0.0, 0.3, 0.0, 0.0];
+        let mut rng = XorShift64::new();
+        for _ in 0..10_000 {
+            let t = sample_from_probs(&probs, &mut rng);
+            assert!(t == 0 || t == 2, "picked token {t} with probability 0");
         }
     }
 
