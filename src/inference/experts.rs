@@ -9,6 +9,7 @@
 //! run on the CPU, or on the GPU while they are in the layer's hot set (see
 //! [`HotExperts`]).
 
+use crate::cuda::{CudaGpu, GpuSlot};
 use crate::inference::hot_experts::{HotExperts, MAX_SWAPS, PROMPT_SWAPS};
 use crate::inference::qmatmul::{matmul_many, matvec_many, QMat};
 use crate::inference::qwen3next::{gpu_for, sigmoid, silu, softmax, take2};
@@ -88,8 +89,8 @@ pub(super) struct Moe<'a> {
     /// Input weights of the shared expert's scalar sigmoid gate (Qwen3-Next);
     /// `None` for an ungated shared expert.
     pub sh_gate: Option<Vec<f32>>,
-    /// Whether the shared expert runs on the GPU (the layer is planned there).
-    pub gpu: bool,
+    /// The GPU the shared expert runs on (where the layer is planned).
+    pub gpu: GpuSlot,
     /// Which routed experts are kept in VRAM, when there is room for some
     /// (see [`plan_hot_experts`]).
     pub hot: Option<std::sync::Mutex<HotExperts>>,
@@ -135,7 +136,7 @@ impl<'a> Moe<'a> {
             up_sh: mat("ffn_up_shexp", e, sh)?,
             down_sh: mat("ffn_down_shexp", sh, e)?,
             sh_gate: None,
-            gpu: false,
+            gpu: None,
             hot: None,
         })
     }
@@ -168,7 +169,7 @@ impl<'a> Moe<'a> {
         let e = self.gate_exps.cols;
         // The shared expert runs on the GPU with the layer, when planned
         // there; routed experts run there when they are in the hot set.
-        let gpu = gpu_for(&self.shared()).filter(|_| self.gpu);
+        let gpu = gpu_for(self.gpu, &self.shared());
         let (mut probs, sh_gu) = if gpu.is_some() {
             (matvec_many(&[(self.router, h)])?.remove(0), None)
         } else {
@@ -302,7 +303,7 @@ impl<'a> Moe<'a> {
 
     /// Record the experts each token in `chosen` was routed to, and bring up
     /// to `max_swaps` of them into VRAM if they have become hot.
-    fn update_hot(&self, gpu: &crate::cuda::CudaGpu, chosen: &[Vec<usize>], max_swaps: usize) {
+    fn update_hot(&self, gpu: &CudaGpu, chosen: &[Vec<usize>], max_swaps: usize) {
         let Some(hot) = &self.hot else {
             return;
         };
@@ -340,7 +341,7 @@ impl<'a> Moe<'a> {
             }
         }
         // The prompt's experts warm the hot set for the reply.
-        let gpu = gpu_for(&self.shared()).filter(|_| self.gpu);
+        let gpu = gpu_for(self.gpu, &self.shared());
         if let Some(gpu) = gpu {
             self.update_hot(gpu, &chosen, PROMPT_SWAPS);
         }
@@ -396,7 +397,7 @@ impl<'a> Moe<'a> {
                 gate: self.gate_sh,
                 up: self.up_sh,
                 down: self.down_sh,
-                gpu: false,
+                gpu: None,
             }
             .forward(h, n)?,
         };
@@ -424,14 +425,14 @@ pub(super) struct Dense<'a> {
     pub gate: QMat<'a>,
     pub up: QMat<'a>,
     pub down: QMat<'a>,
-    /// Whether it runs on the GPU (its layer is planned there).
-    pub gpu: bool,
+    /// The GPU it runs on (where its layer is planned).
+    pub gpu: GpuSlot,
 }
 
 impl Dense<'_> {
     /// The output for `n` inputs `h` (n × n_embd).
     pub fn forward(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
-        if let Some(gpu) = gpu_for(&[self.gate, self.up, self.down]).filter(|_| self.gpu) {
+        if let Some(gpu) = gpu_for(self.gpu, &[self.gate, self.up, self.down]) {
             let [gate, up, down] = [self.gate, self.up, self.down].map(QMat::gpu);
             if let Some(y) = gpu.ffn_q(&gate, &up, &down, h, n) {
                 return Ok(y);
@@ -471,7 +472,18 @@ impl<'a> Ffn<'a> {
         }
     }
 
-    pub fn set_gpu(&mut self, gpu: bool) {
+    /// The size of the routed experts; 0 for a dense feed-forward.
+    pub fn expert_bytes(&self) -> usize {
+        match self {
+            Self::Dense(_) => 0,
+            Self::Moe(m) => [m.gate_exps, m.up_exps, m.down_exps]
+                .iter()
+                .map(|m| m.data.len())
+                .sum(),
+        }
+    }
+
+    pub fn set_gpu(&mut self, gpu: GpuSlot) {
         match self {
             Self::Dense(d) => d.gpu = gpu,
             Self::Moe(m) => m.gpu = gpu,
@@ -498,20 +510,71 @@ const HOT_EXPERT_SLACK: usize = 128 << 20;
 /// plus the uploads cost as much as the CPU computing the same experts from
 /// RAM (Qwen3-Coder-Next decoded at the same speed with or without). It
 /// may pay off where GPU calls are cheaper or the CPU is slower. Returns the
-/// size and the VRAM it may take, or `None` if no layer gets one.
+/// size (the largest, if GPUs differ) and the VRAM the sets may take, or
+/// `None` if no layer gets one.
 pub(super) fn plan_hot_experts<'a, 'b>(
     ffns: impl Iterator<Item = &'b mut Ffn<'a>>,
 ) -> Option<(usize, usize)>
 where
     'a: 'b,
 {
-    let gpu = crate::cuda::CudaGpu::global()?;
-    let mut moes: Vec<&mut Moe> = ffns
-        .filter_map(|f| match f {
-            Ffn::Moe(m) if m.gpu => Some(&mut **m),
-            _ => None,
+    let setting = hot_experts_setting()?;
+    let mut per_gpu: Vec<Vec<&mut Moe>> = CudaGpu::all().iter().map(|_| Vec::new()).collect();
+    for f in ffns {
+        if let Ffn::Moe(m) = f {
+            if let Some(gpu) = m.gpu {
+                per_gpu[gpu.index()].push(&mut **m);
+            }
+        }
+    }
+    // Each GPU keeps experts of its own layers.
+    CudaGpu::all()
+        .iter()
+        .zip(&mut per_gpu)
+        .filter_map(|(gpu, moes)| plan_hot_on(gpu, moes, setting))
+        .reduce(|(n, bytes), (m, more)| (n.max(m), bytes + more))
+}
+
+/// How many experts per layer `SSD_LLM_HOT_EXPERTS` asks to keep in VRAM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum HotSetting {
+    /// As many as fit.
+    Auto,
+    /// At most this many (never 0).
+    UpTo(usize),
+}
+
+/// `SSD_LLM_HOT_EXPERTS`, read once; `None` when experts stay on the CPU (it
+/// is unset, 0 or invalid).
+pub(super) fn hot_experts_setting() -> Option<HotSetting> {
+    static SETTING: std::sync::OnceLock<Option<HotSetting>> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| {
+        let v = std::env::var("SSD_LLM_HOT_EXPERTS").ok()?;
+        parse_hot_setting(&v).unwrap_or_else(|| {
+            tracing::warn!("ignoring SSD_LLM_HOT_EXPERTS={v}: not \"auto\" or a number");
+            None
         })
-        .collect();
+    })
+}
+
+/// `None` if `v` is invalid, `Some(None)` if it turns hot experts off.
+fn parse_hot_setting(v: &str) -> Option<Option<HotSetting>> {
+    match v.trim() {
+        "" => Some(None),
+        "auto" => Some(Some(HotSetting::Auto)),
+        n => n
+            .parse()
+            .ok()
+            .map(|n| (n > 0).then_some(HotSetting::UpTo(n))),
+    }
+}
+
+/// [`plan_hot_experts`] for the layers `moes`, which are on `gpu`.
+fn plan_hot_on(
+    gpu: &CudaGpu,
+    moes: &mut [&mut Moe],
+    setting: HotSetting,
+) -> Option<(usize, usize)> {
     let first = moes.first()?;
     let n_expert = first.n_expert();
     let probe = first.expert(0);
@@ -520,16 +583,15 @@ where
     }
     let expert_bytes: usize = probe.iter().map(|m| m.gpu().data.len()).sum();
     let fits = gpu.cache_room().saturating_sub(HOT_EXPERT_SLACK) / (moes.len() * expert_bytes);
-    let setting = std::env::var("SSD_LLM_HOT_EXPERTS").ok()?;
-    let capacity = match setting.trim() {
-        "auto" => fits,
-        n => n.parse().ok()?,
+    let capacity = match setting {
+        HotSetting::Auto => fits,
+        HotSetting::UpTo(n) => n,
     }
     .min(n_expert);
     if capacity == 0 {
         return None;
     }
-    for m in &mut moes {
+    for m in moes.iter_mut() {
         m.hot = Some(std::sync::Mutex::new(HotExperts::new(n_expert, capacity)));
     }
     Some((capacity, capacity * expert_bytes * moes.len()))
@@ -546,6 +608,17 @@ pub(super) fn swiglu(g: &[f32], u: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_hot_experts_setting() {
+        use HotSetting::*;
+        assert_eq!(parse_hot_setting(" auto "), Some(Some(Auto)));
+        assert_eq!(parse_hot_setting("8"), Some(Some(UpTo(8))));
+        assert_eq!(parse_hot_setting("0"), Some(None));
+        assert_eq!(parse_hot_setting(""), Some(None));
+        assert_eq!(parse_hot_setting("lots"), None);
+        assert_eq!(parse_hot_setting("-1"), None);
+    }
 
     #[test]
     fn test_softmax_routing_renormalizes_the_top_k() {

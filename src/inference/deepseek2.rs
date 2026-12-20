@@ -20,11 +20,12 @@
 //! The model shares the Qwen3-Next path's state, sessions and server
 //! support; see [`crate::inference::qwen3next::Model`].
 
+use crate::cuda::GpuSlot;
 use crate::inference::experts::{plan_hot_experts, Dense, Ffn, Moe, MoeSizes, Routing};
 use crate::inference::glm4::{add_normed, embed, normed, rope, rope_freqs};
 use crate::inference::qmatmul::{matmul_many, QMat};
 use crate::inference::qwen3next::{
-    gpu_for, gpu_prefix, print_gpu_split, project, rms_norm, softmax, LayerState, State,
+    gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax, LayerState, State,
     PREFILL_CHUNK,
 };
 use crate::inference::weights::Weights;
@@ -260,9 +261,9 @@ struct Layer<'a> {
     wo: QMat<'a>,
     ffn_norm: Vec<f32>,
     ffn: Ffn<'a>,
-    /// Whether its projections run on the GPU (see [`gpu_prefix`]). The
+    /// The GPU its projections run on (see [`gpu_prefix`]). The
     /// small per-head ones stay on the CPU.
-    gpu: bool,
+    gpu: GpuSlot,
 }
 
 impl<'a> Layer<'a> {
@@ -281,6 +282,8 @@ pub struct DeepSeek2<'a> {
     pub cfg: Config,
     embd: QMat<'a>,
     output: QMat<'a>,
+    /// The GPU the output head runs on.
+    output_gpu: GpuSlot,
     output_norm: Vec<f32>,
     layers: Vec<Layer<'a>>,
     freqs: Vec<f64>,
@@ -356,7 +359,7 @@ impl<'a> DeepSeek2<'a> {
                     gate: mat("ffn_gate.weight", e, c.n_ff)?,
                     up: mat("ffn_up.weight", e, c.n_ff)?,
                     down: mat("ffn_down.weight", c.n_ff, e)?,
-                    gpu: false,
+                    gpu: None,
                 })
             } else {
                 let (norm, scale) = (c.expert_norm, c.expert_scale);
@@ -383,21 +386,23 @@ impl<'a> DeepSeek2<'a> {
                 wo: mat("attn_output.weight", heads * dv, e)?,
                 ffn_norm: vec("ffn_norm.weight", e)?,
                 ffn,
-                gpu: false,
+                gpu: None,
             });
         }
 
-        if let Some(n) = gpu_prefix(layers.iter().map(Layer::gpu_matrices)) {
-            for l in &mut layers[..n] {
-                l.gpu = true;
-                l.ffn.set_gpu(true);
+        let mut output_gpu = None;
+        let sizes = layers
+            .iter()
+            .map(|l| (l.gpu_matrices(), l.ffn.expert_bytes()));
+        if let Some(placed) = gpu_prefix(sizes) {
+            for (l, &gpu) in layers.iter_mut().zip(&placed) {
+                l.gpu = Some(gpu);
+                l.ffn.set_gpu(Some(gpu));
             }
-            print_gpu_split(n, layers.len());
+            print_gpu_split(&placed, layers.len());
             // The output head is used for every token: it goes before the
             // experts, which get the rest.
-            if let Some(gpu) = gpu_for(&[output]) {
-                gpu.ensure_resident(&[output.gpu()]);
-            }
+            output_gpu = place_output(output);
             if let Some((cap, bytes)) = plan_hot_experts(layers.iter_mut().map(|l| &mut l.ffn)) {
                 println!(
                     "Hot experts: up to {cap} per layer kept in VRAM ({:.1} GB)",
@@ -410,6 +415,7 @@ impl<'a> DeepSeek2<'a> {
         Ok(Self {
             embd,
             output,
+            output_gpu,
             output_norm: w.vec("output_norm.weight", e)?,
             layers,
             freqs,
@@ -480,7 +486,9 @@ impl<'a> DeepSeek2<'a> {
         }
         let mut h = x[(n - 1) * e..].to_vec();
         rms_norm(&mut h, &self.output_norm, c.eps);
-        Ok(Some(project(true, &[self.output], &h, 1)?.remove(0)))
+        Ok(Some(
+            project(self.output_gpu, &[self.output], &h, 1)?.remove(0),
+        ))
     }
 
     /// Rotate the key or query part `x` for position `pos`.

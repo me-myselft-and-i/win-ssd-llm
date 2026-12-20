@@ -567,13 +567,12 @@ impl Inner {
         // scale of the projection into the norm's epsilon).
         if let (Some([kp, kn]), true) = (&keys.ple, pe > 0) {
             let n = n_layer * pe;
-            self.launch_w(
+            self.launch_w_float(
                 self.dev(kp),
                 &b.inp.slice(..e),
                 &mut b.proj.slice_mut(..n),
                 n,
                 e,
-                1,
             )?;
             self.launch_rms_norm(
                 &b.proj.slice(..n),
@@ -612,13 +611,12 @@ impl Inner {
                 1,
                 eps,
             )?;
-            self.launch_w(
+            self.launch_w_float(
                 self.dev(&k.q),
                 &b.xn.slice(..),
                 &mut b.raw.slice_mut(..q_dim),
                 q_dim,
                 e,
-                1,
             )?;
             self.launch_rms_norm(
                 &b.raw.slice(..q_dim),
@@ -639,21 +637,19 @@ impl Inner {
 
             if let Some([kk, kvv, kkn]) = &k.kv {
                 let (ks, vs) = (q_dim..q_dim + kv_dim, q_dim + kv_dim..q_dim + 2 * kv_dim);
-                self.launch_w(
+                self.launch_w_float(
                     self.dev(kk),
                     &b.xn.slice(..),
                     &mut b.raw.slice_mut(ks.clone()),
                     kv_dim,
                     e,
-                    1,
                 )?;
-                self.launch_w(
+                self.launch_w_float(
                     self.dev(kvv),
                     &b.xn.slice(..),
                     &mut b.raw.slice_mut(vs.clone()),
                     kv_dim,
                     e,
-                    1,
                 )?;
                 self.launch_rms_norm(
                     &b.raw.slice(ks.clone()),
@@ -697,13 +693,12 @@ impl Inner {
                 l,
                 &posv,
             )?;
-            self.launch_w(
+            self.launch_w_float(
                 self.dev(&k.o),
                 &b.attn.slice(..q_dim),
                 &mut b.tmp.slice_mut(..),
                 e,
                 q_dim,
-                1,
             )?;
             self.g4_add_norm(&mut b.xb, &b.tmp, &k.post_attn_norm, e, eps, 1.0)?;
 
@@ -721,51 +716,46 @@ impl Inner {
                 1,
                 eps,
             )?;
-            self.launch_w(
+            self.launch_w_float(
                 self.dev(&k.gate),
                 &b.xn.slice(..),
                 &mut b.gb.slice_mut(..ff),
                 ff,
                 e,
-                1,
             )?;
-            self.launch_w(
+            self.launch_w_float(
                 self.dev(&k.up),
                 &b.xn.slice(..),
                 &mut b.ub.slice_mut(..ff),
                 ff,
                 e,
-                1,
             )?;
             self.g4_gelu_mul(&mut b.gb.slice_mut(..ff), &b.ub.slice(..ff), ff)?;
-            self.launch_w(
+            self.launch_w_float(
                 self.dev(&k.down),
                 &b.gb.slice(..ff),
                 &mut b.tmp.slice_mut(..),
                 e,
                 ff,
-                1,
             )?;
             self.g4_add_norm(&mut b.xb, &b.tmp, &k.post_ffn_norm, e, eps, ffn_scale)?;
 
             if let Some([kg, kp, kn]) = &k.ple {
-                self.launch_w(
+                self.launch_w_float(
                     self.dev(kg),
                     &b.xb.slice(..),
                     &mut b.gb.slice_mut(..pe),
                     pe,
                     e,
-                    1,
                 )?;
                 let at = e + il * pe;
                 self.g4_gelu_mul(&mut b.gb.slice_mut(..pe), &b.inp.slice(at..at + pe), pe)?;
-                self.launch_w(
+                self.launch_w_float(
                     self.dev(kp),
                     &b.gb.slice(..pe),
                     &mut b.tmp.slice_mut(..),
                     e,
                     pe,
-                    1,
                 )?;
                 self.g4_add_norm(&mut b.xb, &b.tmp, kn, e, eps, ple_scale)?;
             }
@@ -779,13 +769,12 @@ impl Inner {
             1,
             eps,
         )?;
-        self.launch_w(
+        self.launch_w_float(
             self.dev(&keys.output),
             &b.xn.slice(..),
             &mut b.out.slice_mut(..vocab),
             vocab,
             e,
-            1,
         )?;
         if let Some(cap) = w.softcap {
             self.g4_softcap(&mut b.out.slice_mut(..vocab), cap, vocab)?;

@@ -1,14 +1,14 @@
 //! cudarc-based implementation of the CUDA backend (feature `cuda`).
 
 use super::cache::{weight_key, WeightCache, WeightKey};
-use super::{DecodeLayer, DecodeShape, QMatrix, MIN_GPU_ELEMENTS};
+use super::{DecodeHead, DecodeLayer, DecodeShape, QMatrix, MIN_GPU_ELEMENTS};
 use crate::inference::kv_cache::{KvCache, LayerKvCache};
 use crate::inference::qmatmul::random_quant_matrix;
 use crate::model::gguf::GgmlType;
-use cudarc::driver::sys::CUdevice_attribute;
+use cudarc::driver::sys::{CUdevice_attribute, CUgraphInstantiate_flags, CUstreamCaptureMode};
 use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr, DeviceRepr, DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView,
+    CudaViewMut, DevicePtr, DeviceRepr, DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::collections::HashSet;
@@ -33,8 +33,12 @@ const TOKEN_CHUNK: usize = 256;
 const STAGING_ELEMS: usize = 16 << 20;
 /// Smallest f32 magnitude that rounds to infinity in fp16.
 const F16_OVERFLOW: f32 = 65520.0;
-/// Must match QTOK_TILE in kernels.cu.
-const QTOK_TILE: usize = 8;
+
+/// Whether the `mmq*_` kernels would multiply one of `ws`, so their input
+/// is worth quantizing once for all of them.
+fn uses_q8<const K: usize>(ws: [&DevWeight; K]) -> bool {
+    ws.iter().any(|w| matches!(w, DevWeight::Quant { .. }))
+}
 /// Weights per superblock of the quantized kernels; in_dim must be a multiple.
 const QK_SUPER: usize = 256;
 /// The VRAM copy of the KV cache grows in steps of this many positions.
@@ -79,6 +83,17 @@ impl QFmt {
         }
     }
 
+    /// Output rows each warp of the `mmq*_` kernels computes: the ROWS
+    /// argument of `QUANT_KERNELS` in kernels.cu.
+    fn mmq_rows(self, tile: usize) -> usize {
+        match (self, tile) {
+            (Self::Q6K, _) | (Self::Q4K, 1) => 1,
+            (Self::Q4K, 2 | 4) => 2,
+            (Self::Q4K | Self::Q5K, 2..) => 4,
+            _ => 2,
+        }
+    }
+
     /// What a row's length must be a multiple of for the kernels: whole
     /// blocks for the 32-weight formats (the kernels handle a partial last
     /// superblock), whole superblocks for the others.
@@ -100,6 +115,24 @@ impl QFmt {
             _ => return None,
         })
     }
+}
+
+/// The kernels of one quantized format (`QUANT_KERNELS` in kernels.cu).
+struct QKernels {
+    /// One token with float inputs, for the Gemma 4 decode
+    /// ([`Inner::launch_w_float`]).
+    matvec: CudaFunction,
+    /// One token through several matrices of the same shape.
+    gmatvec: CudaFunction,
+    /// Integer kernels, for tiles of 1, 2, 4 and 8 tokens.
+    mmq: [CudaFunction; 4],
+}
+
+/// Inputs quantized for the `mmq*_` kernels: int8 values and one scale per
+/// block of 32.
+struct Q8Input {
+    q: CudaSlice<i8>,
+    d: CudaSlice<f32>,
 }
 
 /// A weight in VRAM: fp16, or the original quantized blocks.
@@ -125,7 +158,69 @@ pub struct GpuKv {
     v: Option<CudaSlice<f32>>,
     cap: usize,
     kv_dim: usize,
+    /// The model layer its first layer is.
+    first: usize,
     mirrored: Vec<usize>,
+    /// The decode's buffers, kept so its work can be replayed as a graph.
+    work: Option<DecodeWork>,
+    /// The decode of n tokens as a graph (at index 2(n - 1), and 2(n - 1) +
+    /// 1 with the output head), with the weight cache's eviction count
+    /// when it was captured.
+    graphs: Vec<Option<(CudaGraph, u64)>>,
+    /// Set if capturing failed: the work is then launched kernel by kernel.
+    no_graph: bool,
+}
+
+// SAFETY: the graphs' handles are only used under the cache owner's `&mut`
+// and the backend's lock (CUDA graphs only need external serialization).
+unsafe impl Send for GpuKv {}
+
+impl GpuKv {
+    /// Whether the decode of `n_tok` tokens is held as a graph.
+    #[cfg(test)]
+    pub fn graphed(&self, n_tok: usize, head: bool) -> bool {
+        let at = 2 * (n_tok - 1) + head as usize;
+        self.graphs.get(at).is_some_and(|g| g.is_some())
+    }
+}
+
+/// Tokens the decode's buffers hold at least, so that checking a few draft
+/// tokens doesn't reallocate them.
+const DECODE_WORK_TOKENS: usize = 8;
+
+/// The buffers the decode of up to `nt` tokens works in.
+struct DecodeWork {
+    nt: usize,
+    /// `[n_embd, q_dim, kv_dim, n_ff, n_layers]` they were sized for.
+    dims: [usize; 5],
+    /// The largest vocabulary they hold logits for (0: none).
+    vocab: usize,
+    x: CudaSlice<f32>,
+    xn: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k_new: CudaSlice<f32>,
+    v_new: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    tmp: CudaSlice<f32>,
+    gy: CudaSlice<f32>,
+    uy: CudaSlice<f32>,
+    /// Attention scores, `cap` per head.
+    scores: CudaSlice<f32>,
+    /// The output hidden states, then each layer's new K and V rows, then
+    /// the logits if the head ran.
+    out: CudaSlice<f32>,
+    scratch: Q8Input,
+    /// The first token's position and the rows already cached, uploaded
+    /// per call and read by the kernels, so one graph serves every call.
+    at: CudaSlice<i32>,
+}
+
+/// Cache keys of a [`DecodeHead`]'s weights, and its sizes.
+struct HeadKeys {
+    norm: WeightKey,
+    output: WeightKey,
+    vocab: usize,
+    eps: f32,
 }
 
 /// Cache keys of one [`DecodeLayer`]'s weights.
@@ -162,13 +257,19 @@ fn qmatrix_key(m: &QMatrix) -> WeightKey {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ("gguf-matrix", m.data.as_ptr() as usize, m.data.len()).hash(&mut h);
     (format!("{:?}", m.dtype), m.rows, m.cols).hash(&mut h);
+    // Tests free their matrices, and another test's can land at the same
+    // address while the old one is still in VRAM.
+    #[cfg(test)]
+    m.data.hash(&mut h);
     (m.data.len(), h.finish())
 }
 
-static GLOBAL: OnceLock<Result<CudaGpu, String>> = OnceLock::new();
+static GPUS: OnceLock<Result<Vec<CudaGpu>, String>> = OnceLock::new();
 
-/// Process-wide CUDA context, kernels and VRAM weight cache.
+/// One GPU's CUDA context, kernels and VRAM weight cache.
 pub struct CudaGpu {
+    /// Its place in [`CudaGpu::all`].
+    index: usize,
     name: String,
     compute_capability: (i32, i32),
     total_mem: usize,
@@ -187,12 +288,16 @@ struct Inner {
     add: CudaFunction,
     rms_norm: CudaFunction,
     rope: CudaFunction,
-    kv_store: CudaFunction,
     attn: CudaFunction,
+    kv_append: CudaFunction,
     /// Gemma 4's decode (see `gemma4_gpu.rs`).
     g4: Gemma4Kernels,
-    /// `[matvec, matmul, gmatvec]` for each `QFmt`.
-    qkernels: Vec<[CudaFunction; 3]>,
+    /// The kernels of each `QFmt`.
+    qkernels: Vec<QKernels>,
+    quantize_q8: CudaFunction,
+    /// `rms_norm_rows` and `silu_mul` that also quantize their output.
+    rms_norm_q8: CudaFunction,
+    silu_mul_q8: CudaFunction,
     cache: WeightCache<DevWeight>,
     /// Tensors that overflow fp16; computed on the CPU so they are not
     /// re-converted on every call.
@@ -238,15 +343,30 @@ enum UploadError {
 }
 
 impl CudaGpu {
-    /// The shared CUDA backend, initialized on first use. `None` if no usable
-    /// NVIDIA GPU / driver / NVRTC was found (see [`CudaGpu::init_error`]).
+    /// Every GPU in use, in the order layers are placed on them; initialized
+    /// on first use. Empty if no usable NVIDIA GPU / driver / NVRTC was found
+    /// (see [`CudaGpu::init_error`]).
+    pub fn all() -> &'static [CudaGpu] {
+        GPUS.get_or_init(init).as_deref().unwrap_or_default()
+    }
+
+    /// The first GPU, which does all work that isn't placed by layer.
     pub fn global() -> Option<&'static CudaGpu> {
-        GLOBAL.get_or_init(init).as_ref().ok()
+        Self::all().first()
+    }
+
+    /// Its place in [`CudaGpu::all`].
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Why the backend is unavailable, if it is.
     pub fn init_error() -> Option<String> {
-        GLOBAL.get_or_init(init).as_ref().err().cloned()
+        GPUS.get_or_init(init).as_ref().err().cloned()
     }
 
     /// Human-readable device summary for the startup banner.
@@ -616,11 +736,21 @@ impl CudaGpu {
                 let x_dev = g.stream.clone_htod(&xs[t0 * in_dim..(t0 + nt) * in_dim])?;
                 // SAFETY: every element is written by the launches below.
                 let mut y = unsafe { g.stream.alloc::<f32>(nt * total_rows) }?;
+                // The input quantized once for all the matrices.
+                let xq = match keys.iter().any(|k| uses_q8([g.dev(k)])) {
+                    true if in_dim.is_multiple_of(32) => {
+                        let xq = g.q8_input(nt * in_dim)?;
+                        g.quantize(&x_dev.slice(..), &xq, nt * in_dim)?;
+                        Some(xq)
+                    }
+                    _ => None,
+                };
                 let mut at = 0;
                 for (m, k) in ms.iter().zip(&keys) {
                     let len = nt * m.rows;
                     let mut part = y.slice_mut(at..at + len);
-                    g.launch_w(g.dev(k), &x_dev.slice(..), &mut part, m.rows, in_dim, nt)?;
+                    let x = &x_dev.slice(..);
+                    g.launch_wq(g.dev(k), x, xq.as_ref(), &mut part, m.rows, in_dim, nt)?;
                     at += len;
                 }
                 let host = g.stream.clone_dtoh(&y)?;
@@ -729,8 +859,24 @@ impl CudaGpu {
                 let mut xs = unsafe { g.stream.alloc::<f32>(n) }?;
                 g.launch_w(g.dev(&ko), &a, &mut tmp.slice_mut(..), n_embd, q_dim, nt)?;
                 g.launch_add(&mut h.slice_mut(..), &tmp.slice(..), n)?;
-                g.launch_rms_norm(&h.slice(..), &norm, &mut xs.slice_mut(..), n_embd, nt, eps)?;
-                g.ffn_dev(&ks, &xs.slice(..), &mut tmp.slice_mut(..), n_ff, n_embd, nt)?;
+                // The norm quantizes its output for gate and up, SwiGLU its
+                // own for down, if they take int8 inputs.
+                let scratch = g.q8_input(nt * n_embd.max(n_ff).next_multiple_of(32))?;
+                let ffn_in = [g.dev(&ks[0]), g.dev(&ks[1])];
+                let (x, xs_mut) = (&h.slice(..), &mut xs.slice_mut(..));
+                let fq =
+                    g.launch_rms_norm_for(x, &norm, xs_mut, &scratch, ffn_in, n_embd, nt, eps)?;
+                let out = &mut tmp.slice_mut(..);
+                g.ffn_dev_q(
+                    &ks,
+                    &xs.slice(..),
+                    fq,
+                    Some(&scratch),
+                    out,
+                    n_ff,
+                    n_embd,
+                    nt,
+                )?;
                 g.launch_add(&mut h.slice_mut(..), &tmp.slice(..), n)?;
                 result.extend(g.stream.clone_dtoh(&h)?);
             }
@@ -740,12 +886,12 @@ impl CudaGpu {
         .is_some()
     }
 
-    /// Run one token through `layers`, the model's first `layers.len()`
-    /// layers (all of them, or the part of a split that runs on the GPU):
-    /// `hidden` (the token's embedding) becomes the last of these layers'
-    /// output, and the token's K and V are appended to `kv` for each of
-    /// them. RoPE uses `position`; the token goes in the cache after its
-    /// current contents.
+    /// Run one token through `layers`, the model's layers from `first` on
+    /// that are on this GPU (all of them, or its part of a split): `hidden`
+    /// (the token's embedding, or the output of the layer before) becomes
+    /// the last of these layers' output, and the token's K and V are appended
+    /// to `kv` for each of them. RoPE uses `position`; the token goes in the
+    /// cache after its current contents.
     ///
     /// One upload and one download per token, against two per layer for the
     /// per-layer entry points. The KV cache of these layers is copied to
@@ -756,11 +902,80 @@ impl CudaGpu {
         &self,
         layers: &[DecodeLayer],
         shape: &DecodeShape,
+        first: usize,
         kv: &mut KvCache,
         hidden: &mut [f32],
         position: usize,
     ) -> bool {
-        let (n_layers, n_embd) = (layers.len(), hidden.len());
+        self.decode_tokens(layers, shape, first, kv, hidden, 1, position)
+    }
+
+    /// [`CudaGpu::decode_token`] for `n_tok` consecutive tokens at positions
+    /// `position..`, in one round trip: `hidden` holds them token-major, and
+    /// each attends to the cache and to the tokens before it. Checking
+    /// several draft tokens costs about as much as decoding one, since the
+    /// weights are read once for all of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_tokens(
+        &self,
+        layers: &[DecodeLayer],
+        shape: &DecodeShape,
+        first: usize,
+        kv: &mut KvCache,
+        hidden: &mut [f32],
+        n_tok: usize,
+        position: usize,
+    ) -> bool {
+        self.decode_impl(layers, shape, first, kv, hidden, n_tok, position, None)
+            .is_some()
+    }
+
+    /// [`CudaGpu::decode_tokens`] through the model's last layers, then the
+    /// output head on every token's final hidden state in the same round
+    /// trip (and the same graph). Returns the tokens' logits, token-major;
+    /// `Some(None)` if the layers ran but the head didn't (it isn't resident
+    /// on this GPU, or its shapes don't fit), and `None`, changing nothing,
+    /// if the layers didn't run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_head(
+        &self,
+        layers: &[DecodeLayer],
+        shape: &DecodeShape,
+        first: usize,
+        kv: &mut KvCache,
+        hidden: &mut [f32],
+        n_tok: usize,
+        position: usize,
+        head: &DecodeHead,
+    ) -> Option<Option<Vec<f32>>> {
+        self.decode_impl(
+            layers,
+            shape,
+            first,
+            kv,
+            hidden,
+            n_tok,
+            position,
+            Some(head),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_impl(
+        &self,
+        layers: &[DecodeLayer],
+        shape: &DecodeShape,
+        first: usize,
+        kv: &mut KvCache,
+        hidden: &mut [f32],
+        n_tok: usize,
+        position: usize,
+        head: Option<&DecodeHead>,
+    ) -> Option<Option<Vec<f32>>> {
+        if n_tok == 0 || !hidden.len().is_multiple_of(n_tok) {
+            return None;
+        }
+        let (n_layers, n_embd) = (layers.len(), hidden.len() / n_tok);
         let DecodeShape {
             n_head,
             n_head_kv,
@@ -768,47 +983,70 @@ impl CudaGpu {
             ..
         } = *shape;
         let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
-        let seq = kv.seq_len();
+        if n_layers == 0 || first + n_layers > kv.n_layers() {
+            return None;
+        }
+        let range = first..first + n_layers;
+        let head = head.filter(|h| h.fits(n_embd));
+        let seq = kv.layer(first).seq_len();
         let max_len = kv.max_seq_len();
-        if n_layers == 0
-            || n_layers > kv.n_layers()
-            || n_head == 0
+        if n_head == 0
             || n_head_kv == 0
             || !head_dim.is_multiple_of(2)
+            || seq + n_tok > max_len
             || !layers.iter().all(|l| l.fits(n_embd, q_dim, kv_dim))
-            || (0..n_layers).any(|l| kv.layer(l).seq_len() != seq)
+            || range.clone().any(|l| kv.layer(l).seq_len() != seq)
         {
-            return false;
+            return None;
         }
-        let (kv_layers, gpu_kv) = kv.parts_mut();
-        let kv_layers = &mut kv_layers[..n_layers];
+        let (kv_layers, gpu_kv) = kv.parts_mut(self.index);
+        let kv_layers = &mut kv_layers[range];
+        if gpu_kv.first != first {
+            *gpu_kv = GpuKv::default();
+        }
         let out = self.run(|g| {
             let Some(keys) = g.resident_decode(layers)? else {
                 return Ok(None);
             };
-            if !g.ensure_kv(gpu_kv, n_layers, kv_dim, seq + 1, max_len)?
+            if !g.ensure_kv(gpu_kv, n_layers, kv_dim, seq + n_tok, max_len)?
                 || !g.sync_kv(gpu_kv, kv_layers)?
             {
                 return Ok(None);
             }
-            g.decode_dev(layers, &keys, gpu_kv, hidden, seq, position, shape)
-                .map(Some)
+            gpu_kv.first = first;
+            let head = match head {
+                Some(h) => g.resident_head(h)?,
+                None => None,
+            };
+            let out = g.decode_dev(
+                layers,
+                &keys,
+                head.as_ref(),
+                gpu_kv,
+                hidden,
+                n_tok,
+                seq,
+                position,
+                shape,
+            )?;
+            Ok(Some((out, head.is_some())))
         });
-        let Some(out) = out else {
-            return false;
-        };
-        hidden.copy_from_slice(&out[..n_embd]);
+        let (out, with_head) = out?;
+        let n = n_tok * n_embd;
+        hidden.copy_from_slice(&out[..n]);
+        let rows = n_tok * kv_dim;
         for (l, layer) in kv_layers.iter_mut().enumerate() {
-            let at = n_embd + l * 2 * kv_dim;
-            layer.append(
-                out[at..at + kv_dim].to_vec(),
-                out[at + kv_dim..at + 2 * kv_dim].to_vec(),
-            );
-            // The new row was written to VRAM by the kernel.
+            let at = n + l * 2 * rows;
+            let (ks, vs) = out[at..at + 2 * rows].split_at(rows);
+            for (k, v) in ks.chunks(kv_dim).zip(vs.chunks(kv_dim)) {
+                layer.append(k.to_vec(), v.to_vec());
+            }
+            // The new rows were written to VRAM by the decode.
             gpu_kv.mirrored[l] = layer.seq_len();
             layer.mark_unchanged();
         }
-        true
+        let logits_at = n + n_layers * 2 * rows;
+        Some(with_head.then(|| out[logits_at..].to_vec()))
     }
 
     /// Lock the context, run `f`, and turn driver errors into a permanent CPU
@@ -892,11 +1130,47 @@ impl Inner {
     }
 
     /// y = W × x for `n_tok` token-major inputs, whatever format W is in.
-    #[allow(clippy::too_many_arguments)]
     fn launch_w(
         &self,
         w: &DevWeight,
         x: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
+        out_dim: usize,
+        in_dim: usize,
+        n_tok: usize,
+    ) -> Result<(), DriverError> {
+        self.launch_wq(w, x, None, y, out_dim, in_dim, n_tok)
+    }
+
+    /// [`Self::launch_w`] for one token, with float inputs for quantized
+    /// weights: for the Gemma 4 decode, which is captured as a graph, where
+    /// the int8 path would allocate its buffers.
+    pub(crate) fn launch_w_float(
+        &self,
+        w: &DevWeight,
+        x: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<(), DriverError> {
+        match w {
+            DevWeight::Quant { buf, fmt } => {
+                let matvec = &self.qkernels[*fmt as usize].matvec;
+                self.launch_matvec_q((matvec, *fmt), buf, x, y, out_dim, in_dim)
+            }
+            _ => self.launch_w(w, x, y, out_dim, in_dim, 1),
+        }
+    }
+
+    /// [`Self::launch_w`], with `x` already quantized into `xq` by
+    /// [`Self::quantize`] if given: several matrices that read the same
+    /// input then quantize it once.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_wq(
+        &self,
+        w: &DevWeight,
+        x: &CudaView<f32>,
+        xq: Option<&Q8Input>,
         y: &mut CudaViewMut<f32>,
         out_dim: usize,
         in_dim: usize,
@@ -923,24 +1197,104 @@ impl Inner {
                 Ok(())
             }
             DevWeight::Quant { buf, fmt } => {
-                let [matvec, matmul, _] = &self.qkernels[*fmt as usize];
-                let (f, cfg) = if n_tok == 1 {
-                    (matvec, rows_cfg(out_dim.div_ceil(fmt.rows_per_warp())))
-                } else {
-                    (matmul, tiled_cfg(out_dim, n_tok, QTOK_TILE))
+                // Integer dot products with int8 inputs, one token or several:
+                // a token gets the same numbers either way.
+                let [mmq1, mmq2, mmq4, mmq8] = &self.qkernels[*fmt as usize].mmq;
+                let (mmq, tile) = match n_tok {
+                    1 => (mmq1, 1),
+                    2 => (mmq2, 2),
+                    3..=4 => (mmq4, 4),
+                    _ => (mmq8, 8),
                 };
-                let (out_i, in_i, nt_i) = (out_dim as i32, in_dim as i32, n_tok as i32);
-                let mut b = self.stream.launch_builder(f);
-                b.arg(buf).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&nt_i);
-                // SAFETY: argument types and order match the `QUANT_KERNELS`
-                // kernels; buf holds out_dim rows of in_dim weights in `fmt`
-                // (in_dim % fmt.row_multiple() == 0), x n_tok*in_dim and y
-                // n_tok*out_dim.
-                unsafe { b.launch(cfg) }?;
-                Ok(())
+                let own;
+                let xq = match xq {
+                    Some(xq) => xq,
+                    None => {
+                        own = self.q8_input(n_tok * in_dim)?;
+                        self.quantize(x, &own, n_tok * in_dim)?;
+                        &own
+                    }
+                };
+                self.launch_mmq((mmq, tile, *fmt), buf, xq, y, out_dim, in_dim, n_tok)
             }
             DevWeight::Norm(_) => unreachable!("norm weights are not matrices"),
         }
+    }
+
+    /// y = W × x for one token with float inputs (`matvec_*`).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_matvec_q(
+        &self,
+        (matvec, fmt): (&CudaFunction, QFmt),
+        buf: &CudaSlice<u16>,
+        x: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<(), DriverError> {
+        let cfg = rows_cfg(out_dim.div_ceil(fmt.rows_per_warp()));
+        let (out_i, in_i, nt_i) = (out_dim as i32, in_dim as i32, 1i32);
+        let mut b = self.stream.launch_builder(matvec);
+        b.arg(buf).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&nt_i);
+        // SAFETY: argument types and order match the `matvec_*` kernels; buf
+        // holds out_dim rows of in_dim weights in `fmt` (in_dim %
+        // fmt.row_multiple() == 0), x in_dim and y out_dim.
+        unsafe { b.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Room for `n` quantized inputs (a multiple of 32).
+    fn q8_input(&self, n: usize) -> Result<Q8Input, DriverError> {
+        // SAFETY: `quantize` writes what a matmul then reads.
+        Ok(Q8Input {
+            q: unsafe { self.stream.alloc::<i8>(n) }?,
+            d: unsafe { self.stream.alloc::<f32>(n / 32) }?,
+        })
+    }
+
+    /// The first `n` elements of x (a multiple of 32) into `xq`, as int8
+    /// blocks of 32 with a scale each (`quantize_q8`).
+    fn quantize(&self, x: &CudaView<f32>, xq: &Q8Input, n: usize) -> Result<(), DriverError> {
+        assert!(n.is_multiple_of(32) && x.len() >= n && xq.q.len() >= n);
+        let nblk = n / 32;
+        let nblk_i = nblk as i32;
+        let mut b = self.stream.launch_builder(&self.quantize_q8);
+        b.arg(x).arg(&xq.q).arg(&xq.d).arg(&nblk_i);
+        // SAFETY: argument types and order match `quantize_q8`; x holds
+        // nblk * 32 floats, xq.q as many bytes and xq.d nblk scales.
+        unsafe { b.launch(rows_cfg(nblk)) }?;
+        Ok(())
+    }
+
+    /// y = W × x for `n_tok` tokens with integer dot products: `mmq` (an
+    /// `mmq*_` kernel for tiles of `tile` tokens) multiplies with x as
+    /// [`Self::quantize`] left it in `xq`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mmq(
+        &self,
+        (mmq, tile, fmt): (&CudaFunction, usize, QFmt),
+        buf: &CudaSlice<u16>,
+        xq: &Q8Input,
+        y: &mut CudaViewMut<f32>,
+        out_dim: usize,
+        in_dim: usize,
+        n_tok: usize,
+    ) -> Result<(), DriverError> {
+        assert!(xq.q.len() >= n_tok * in_dim);
+        let (out_i, in_i, nt_i) = (out_dim as i32, in_dim as i32, n_tok as i32);
+        let mut b = self.stream.launch_builder(mmq);
+        b.arg(buf)
+            .arg(&xq.q)
+            .arg(&xq.d)
+            .arg(y)
+            .arg(&out_i)
+            .arg(&in_i)
+            .arg(&nt_i);
+        // SAFETY: argument types and order match the `mmq_*` kernels; buf
+        // holds out_dim rows of in_dim weights in its format, xq and xd the
+        // quantized n_tok x in_dim inputs, y n_tok*out_dim.
+        unsafe { b.launch(tiled_cfg(out_dim.div_ceil(fmt.mmq_rows(tile)), n_tok, tile)) }?;
+        Ok(())
     }
 
     fn launch_matvec(
@@ -1064,7 +1418,9 @@ impl Inner {
             guards.push(guard);
         }
         let (out_i, in_i, xs_i) = (out_dim as i32, in_dim as i32, x_stride as i32);
-        let mut b = self.stream.launch_builder(&self.qkernels[fmt as usize][2]);
+        let mut b = self
+            .stream
+            .launch_builder(&self.qkernels[fmt as usize].gmatvec);
         b.arg(&ptrs).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&xs_i);
         let cfg = LaunchConfig {
             grid_dim: (
@@ -1086,8 +1442,39 @@ impl Inner {
     /// out = down × (silu(gate × x) ⊙ (up × x)) for `nt` tokens, on device.
     fn ffn_dev(
         &self,
-        [kg, ku, kd]: &[WeightKey; 3],
+        keys: &[WeightKey; 3],
         x: &CudaView<f32>,
+        out: &mut CudaViewMut<f32>,
+        n_ff: usize,
+        n_embd: usize,
+        nt: usize,
+    ) -> Result<(), DriverError> {
+        let ws = keys.each_ref().map(|k| self.dev(k));
+        if !uses_q8(ws) {
+            return self.ffn_dev_q(keys, x, None, None, out, n_ff, n_embd, nt);
+        }
+        // x quantized once for gate and up; SwiGLU's output for down.
+        let scratch = self.q8_input(nt * n_embd.max(n_ff).next_multiple_of(32))?;
+        let xq = match uses_q8([ws[0], ws[1]]) && n_embd.is_multiple_of(32) {
+            true => {
+                self.quantize(x, &scratch, nt * n_embd)?;
+                Some(&scratch)
+            }
+            false => None,
+        };
+        self.ffn_dev_q(keys, x, xq, Some(&scratch), out, n_ff, n_embd, nt)
+    }
+
+    /// [`Self::ffn_dev`], with x already quantized in `xq` if given, and
+    /// the down projection's input quantized into `scratch` (room for
+    /// `nt * n_ff`, and may be `xq`'s buffer) as SwiGLU computes it.
+    #[allow(clippy::too_many_arguments)]
+    fn ffn_dev_q(
+        &self,
+        keys: &[WeightKey; 3],
+        x: &CudaView<f32>,
+        xq: Option<&Q8Input>,
+        scratch: Option<&Q8Input>,
         out: &mut CudaViewMut<f32>,
         n_ff: usize,
         n_embd: usize,
@@ -1096,10 +1483,93 @@ impl Inner {
         // SAFETY: both are written in full by the gate/up projections.
         let mut gy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
         let mut uy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
-        self.launch_w(self.dev(kg), x, &mut gy.slice_mut(..), n_ff, n_embd, nt)?;
-        self.launch_w(self.dev(ku), x, &mut uy.slice_mut(..), n_ff, n_embd, nt)?;
-        self.launch_silu_mul(&mut gy, &uy, nt * n_ff)?;
-        self.launch_w(self.dev(kd), &gy.slice(..), out, n_embd, n_ff, nt)
+        let shape = (n_ff, n_embd, nt);
+        self.ffn_dev_in(keys, x, xq, scratch, (&mut gy, &mut uy), out, shape)
+    }
+
+    /// [`Self::ffn_dev_q`] in the buffers `gy` and `uy` (room for `nt *
+    /// n_ff` each), so it allocates nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn ffn_dev_in(
+        &self,
+        [kg, ku, kd]: &[WeightKey; 3],
+        x: &CudaView<f32>,
+        xq: Option<&Q8Input>,
+        scratch: Option<&Q8Input>,
+        (gy, uy): (&mut CudaSlice<f32>, &mut CudaSlice<f32>),
+        out: &mut CudaViewMut<f32>,
+        (n_ff, n_embd, nt): (usize, usize, usize),
+    ) -> Result<(), DriverError> {
+        let (wg, wu, wd) = (self.dev(kg), self.dev(ku), self.dev(kd));
+        self.launch_wq(wg, x, xq, &mut gy.slice_mut(..), n_ff, n_embd, nt)?;
+        self.launch_wq(wu, x, xq, &mut uy.slice_mut(..), n_ff, n_embd, nt)?;
+        // The projections above are queued before SwiGLU overwrites scratch.
+        let gq = scratch.filter(|_| uses_q8([wd]) && n_ff.is_multiple_of(32));
+        match gq {
+            Some(gq) => self.launch_silu_mul_q8(gy, uy, gq, nt * n_ff)?,
+            None => self.launch_silu_mul(gy, uy, nt * n_ff)?,
+        }
+        self.launch_wq(wd, &gy.slice(..), gq, out, n_embd, n_ff, nt)
+    }
+
+    /// y = rms_norm(x) * w for `nt` rows of `n`, and y quantized into `yq`
+    /// if some of `ws`, the matrices y goes to, would use it.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_rms_norm_for<'s, const K: usize>(
+        &self,
+        x: &CudaView<f32>,
+        w: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
+        yq: &'s Q8Input,
+        ws: [&DevWeight; K],
+        n: usize,
+        nt: usize,
+        eps: f32,
+    ) -> Result<Option<&'s Q8Input>, DriverError> {
+        if !uses_q8(ws) || !n.is_multiple_of(32) {
+            self.launch_rms_norm(x, w, y, n, nt, eps)?;
+            return Ok(None);
+        }
+        assert!(x.len() >= n * nt && y.len() >= n * nt && w.len() >= n && yq.q.len() >= n * nt);
+        let n_i = n as i32;
+        let mut b = self.stream.launch_builder(&self.rms_norm_q8);
+        b.arg(x)
+            .arg(w)
+            .arg(y)
+            .arg(&yq.q)
+            .arg(&yq.d)
+            .arg(&n_i)
+            .arg(&eps);
+        let threads = if n >= 2048 { 1024 } else { THREADS_PER_BLOCK };
+        let cfg = LaunchConfig {
+            grid_dim: (nt as u32, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: argument types and order match `rms_norm_rows_q8` (one
+        // block of at most 1024 threads, a multiple of 32, per row); n % 32
+        // == 0 and the sizes are checked above.
+        unsafe { b.launch(cfg) }?;
+        Ok(Some(yq))
+    }
+
+    /// In place: g = silu(g) ⊙ u over the first `n` elements (a multiple of
+    /// 32), and g quantized into `gq`.
+    fn launch_silu_mul_q8(
+        &self,
+        g: &mut CudaSlice<f32>,
+        u: &CudaSlice<f32>,
+        gq: &Q8Input,
+        n: usize,
+    ) -> Result<(), DriverError> {
+        assert!(n.is_multiple_of(32) && g.len() >= n && u.len() >= n && gq.q.len() >= n);
+        let len = n as i32;
+        let mut b = self.stream.launch_builder(&self.silu_mul_q8);
+        b.arg(g).arg(u).arg(&gq.q).arg(&gq.d).arg(&len);
+        // SAFETY: argument types and order match `silu_mul_q8`; sizes checked
+        // above, and blocks are whole warps.
+        unsafe { b.launch(elementwise_cfg(n)) }?;
+        Ok(())
     }
 
     /// In place: h += o over the first `n` elements.
@@ -1248,6 +1718,27 @@ impl Inner {
         Ok(Some(keys))
     }
 
+    /// The keys of `head`'s weights if its matrix is resident (it was placed
+    /// on this GPU); `Ok(None)` if not. Never uploads the matrix: that
+    /// could evict others to make room.
+    fn resident_head(&mut self, head: &DecodeHead) -> Result<Option<HeadKeys>, DriverError> {
+        if !self.cache.contains(&qmatrix_key(&head.output)) {
+            return Ok(None);
+        }
+        let (Some(output), Some(norm)) = (
+            self.resident_q(&head.output)?,
+            self.resident_norm(&head.norm)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(HeadKeys {
+            norm,
+            output,
+            vocab: head.output.rows,
+            eps: head.eps,
+        }))
+    }
+
     /// Size `kv` for at least `needed` positions of `n_layers` layers. Growing
     /// it starts a fresh copy, filled again by `sync_kv`. `Ok(false)` if there
     /// isn't enough free VRAM.
@@ -1317,19 +1808,148 @@ impl Inner {
         Ok(true)
     }
 
-    /// The decode of one token through all `layers`, on device. Returns the
-    /// output hidden state followed by each layer's new K and V row.
+    /// The decode of `nt` consecutive tokens through all `layers`, on device.
+    /// Returns their output hidden states (token-major), then for each layer
+    /// the tokens' new K rows followed by their new V rows.
+    ///
+    /// The work runs in buffers kept in `kv`, reading the position from
+    /// device memory, so it is captured into a CUDA graph the first time
+    /// for each token count and replayed after that: one launch instead of
+    /// about twenty per layer, which is most of a small model's time. It is
+    /// captured again when the weight cache drops anything (a weight could
+    /// then live elsewhere) or the buffers are reallocated.
     #[allow(clippy::too_many_arguments)]
     fn decode_dev(
         &self,
         layers: &[DecodeLayer],
         keys: &[DecodeKeys],
+        head: Option<&HeadKeys>,
         kv: &mut GpuKv,
         hidden: &[f32],
+        nt: usize,
         seq: usize,
         position: usize,
         shape: &DecodeShape,
     ) -> Result<Vec<f32>, DriverError> {
+        let (n_embd, n_layers) = (hidden.len() / nt, layers.len());
+        let (q_dim, kv_dim) = (
+            shape.n_head * shape.head_dim,
+            shape.n_head_kv * shape.head_dim,
+        );
+        let n_ff = layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+        let dims = [n_embd, q_dim, kv_dim, n_ff, n_layers];
+        let vocab = head.map_or(0, |h| h.vocab);
+        if kv
+            .work
+            .as_ref()
+            .is_none_or(|w| w.nt < nt || w.dims != dims || w.vocab < vocab)
+        {
+            kv.graphs.clear();
+            kv.work = None;
+            let cap_nt = nt.max(DECODE_WORK_TOKENS);
+            kv.work = Some(self.decode_work(cap_nt, dims, vocab, kv.cap, shape.n_head)?);
+        }
+        let evictions = self.cache.evictions();
+        let GpuKv {
+            k,
+            v,
+            cap,
+            work,
+            graphs,
+            no_graph,
+            ..
+        } = kv;
+        let (Some(kb), Some(vb)) = (k.as_mut(), v.as_mut()) else {
+            unreachable!("ensure_kv allocated both");
+        };
+        let work = work.as_mut().expect("allocated above");
+        let cap = *cap;
+        self.stream
+            .memcpy_htod(hidden, &mut work.x.slice_mut(..hidden.len()))?;
+        self.stream
+            .memcpy_htod(&[position as i32, seq as i32], &mut work.at)?;
+
+        if graphs.len() < 2 * nt {
+            graphs.resize_with(2 * nt, || None);
+        }
+        let graph = &mut graphs[2 * (nt - 1) + head.is_some() as usize];
+        if graph.as_ref().is_some_and(|(_, n)| *n != evictions) {
+            *graph = None;
+        }
+        if graph.is_none() && !*no_graph {
+            self.stream
+                .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let encoded = self.decode_encode(layers, keys, head, (kb, vb, cap), work, nt, shape);
+            let captured = self.stream.end_capture(CUgraphInstantiate_flags(0));
+            match (encoded, captured) {
+                (Ok(()), Ok(Some(g))) => *graph = Some((g, evictions)),
+                (encoded, captured) => {
+                    warn!(
+                        "CUDA graph capture of the decode failed ({:?}, {:?}); \
+                         launching its kernels one by one",
+                        encoded.err(),
+                        captured.err()
+                    );
+                    *no_graph = true;
+                }
+            }
+        }
+        match graph {
+            Some((g, _)) => g.launch()?,
+            None => self.decode_encode(layers, keys, head, (kb, vb, cap), work, nt, shape)?,
+        }
+        let len = nt * (n_embd + n_layers * 2 * kv_dim + vocab);
+        self.stream.clone_dtoh(&work.out.slice(..len))
+    }
+
+    /// Buffers for the decode of up to `nt` tokens with the sizes `dims`
+    /// (see [`DecodeWork`]), logits of `vocab` and a cache of `cap` rows.
+    fn decode_work(
+        &self,
+        nt: usize,
+        dims: [usize; 5],
+        vocab: usize,
+        cap: usize,
+        n_head: usize,
+    ) -> Result<DecodeWork, DriverError> {
+        let [n_embd, q_dim, kv_dim, n_ff, n_layers] = dims;
+        // SAFETY: each buffer is written before it is read.
+        let a = |len: usize| unsafe { self.stream.alloc::<f32>(len) };
+        let widest = n_embd.max(q_dim).max(n_ff).next_multiple_of(32);
+        Ok(DecodeWork {
+            nt,
+            dims,
+            vocab,
+            x: a(nt * n_embd)?,
+            xn: a(nt * n_embd)?,
+            q: a(nt * q_dim)?,
+            k_new: a(nt * kv_dim)?,
+            v_new: a(nt * kv_dim)?,
+            attn: a(nt * q_dim)?,
+            tmp: a(nt * n_embd)?,
+            gy: a(nt * n_ff)?,
+            uy: a(nt * n_ff)?,
+            scores: a(n_head * cap)?,
+            out: a(nt * (n_embd + n_layers * 2 * kv_dim + vocab))?,
+            scratch: self.q8_input(nt * widest)?,
+            at: self.stream.alloc_zeros::<i32>(2)?,
+        })
+    }
+
+    /// Queue the decode of `nt` tokens from `b.x` into `b.out`, and the
+    /// output head if given: only launches, reading the position and cache
+    /// length from `b.at`, so the queue can be captured as a graph.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_encode(
+        &self,
+        layers: &[DecodeLayer],
+        keys: &[DecodeKeys],
+        head: Option<&HeadKeys>,
+        (kb, vb, cap): (&mut CudaSlice<f32>, &mut CudaSlice<f32>, usize),
+        b: &mut DecodeWork,
+        nt: usize,
+        shape: &DecodeShape,
+    ) -> Result<(), DriverError> {
         let DecodeShape {
             n_head,
             n_head_kv,
@@ -1337,175 +1957,233 @@ impl Inner {
             rope_theta,
             eps,
         } = *shape;
-        let (n_embd, n_layers) = (hidden.len(), layers.len());
-        let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
-        let (seq_len, layer_len) = (seq + 1, kv.cap * kv_dim);
-        let (Some(kb), Some(vb)) = (kv.k.as_mut(), kv.v.as_mut()) else {
-            unreachable!("ensure_kv allocated both");
-        };
-        let mut x = self.stream.clone_htod(hidden)?;
-        // SAFETY: each buffer is written in full before it is read.
-        let mut xn = unsafe { self.stream.alloc::<f32>(n_embd) }?;
-        let mut qkv = unsafe { self.stream.alloc::<f32>(q_dim + 2 * kv_dim) }?;
-        let mut attn = unsafe { self.stream.alloc::<f32>(q_dim) }?;
-        let mut tmp = unsafe { self.stream.alloc::<f32>(n_embd) }?;
-        let mut scores = unsafe { self.stream.alloc::<f32>(n_head * seq_len) }?;
-        let mut out = unsafe { self.stream.alloc::<f32>(n_embd + n_layers * 2 * kv_dim) }?;
+        let [n_embd, q_dim, kv_dim, _, n_layers] = b.dims;
+        let (n, rows, layer_len) = (nt * n_embd, nt * kv_dim, cap * kv_dim);
+        let DecodeWork {
+            x,
+            xn,
+            q,
+            k_new,
+            v_new,
+            attn,
+            tmp,
+            gy,
+            uy,
+            scores,
+            out,
+            scratch,
+            at,
+            ..
+        } = b;
+        let (posd, seqd) = (at.slice(0..1), at.slice(1..2));
         for (l, (layer, k)) in layers.iter().zip(keys).enumerate() {
-            self.launch_rms_norm(
+            let projections = [
+                (self.dev(&k.q), &mut *q, q_dim),
+                (self.dev(&k.k), &mut *k_new, kv_dim),
+                (self.dev(&k.v), &mut *v_new, kv_dim),
+            ];
+            let ws = [projections[0].0, projections[1].0, projections[2].0];
+            // Inputs quantized once for all the matrices that read them.
+            let xq = self.launch_rms_norm_for(
                 &x.slice(..),
                 &self.norm(&k.attn_norm),
                 &mut xn.slice_mut(..),
+                scratch,
+                ws,
                 n_embd,
-                1,
+                nt,
                 eps,
             )?;
-            let projections = [
-                (&k.q, 0..q_dim),
-                (&k.k, q_dim..q_dim + kv_dim),
-                (&k.v, q_dim + kv_dim..q_dim + 2 * kv_dim),
-            ];
-            for (key, range) in projections {
-                let rows = range.len();
-                self.launch_w(
-                    self.dev(key),
-                    &xn.slice(..),
-                    &mut qkv.slice_mut(range),
-                    rows,
-                    n_embd,
-                    1,
+            for (w, y, rows) in projections {
+                self.launch_wq(w, &xn.slice(..), xq, &mut y.slice_mut(..), rows, n_embd, nt)?;
+            }
+            for t in 0..nt {
+                let qt = &mut q.slice_mut(t * q_dim..(t + 1) * q_dim);
+                self.launch_rope(qt, n_head, head_dim, t, rope_theta, &posd)?;
+                let kt = &mut k_new.slice_mut(t * kv_dim..(t + 1) * kv_dim);
+                self.launch_rope(kt, n_head_kv, head_dim, t, rope_theta, &posd)?;
+            }
+            // The tokens' rows go in the cache after its contents, and out.
+            let cached = l * layer_len..(l + 1) * layer_len;
+            let new_kv = n + l * 2 * rows;
+            self.launch_kv_append(
+                (&k_new.slice(..rows), &v_new.slice(..rows)),
+                &mut kb.slice_mut(cached.clone()),
+                &mut vb.slice_mut(cached.clone()),
+                &mut out.slice_mut(new_kv..new_kv + 2 * rows),
+                kv_dim,
+                &seqd,
+            )?;
+            // Token t attends to the cache and to tokens 0..=t; the output
+            // is quantized there for wo if it takes int8 inputs.
+            let wo = self.dev(&k.o);
+            let aq = (uses_q8([wo]) && head_dim.is_multiple_of(32)).then_some(&*scratch);
+            for t in 0..nt {
+                self.launch_attn(
+                    &q.slice(t * q_dim..(t + 1) * q_dim),
+                    (&kb.slice(cached.clone()), &vb.slice(cached.clone())),
+                    &mut attn.slice_mut(t * q_dim..(t + 1) * q_dim),
+                    aq.map(|s| (s, t * q_dim)),
+                    (&mut scores.slice_mut(..), cap),
+                    (t + 1, &seqd),
+                    shape,
                 )?;
             }
-            self.launch_rope(
-                &mut qkv.slice_mut(..q_dim + kv_dim),
-                n_head + n_head_kv,
-                head_dim,
-                position,
-                rope_theta,
-            )?;
-            let row = l * layer_len + seq * kv_dim;
-            let new_kv = n_embd + l * 2 * kv_dim;
-            self.launch_kv_store(
-                &qkv.slice(q_dim..),
-                &mut kb.slice_mut(row..row + kv_dim),
-                &mut vb.slice_mut(row..row + kv_dim),
-                &mut out.slice_mut(new_kv..new_kv + 2 * kv_dim),
-                kv_dim,
-            )?;
-            let cached = l * layer_len..l * layer_len + seq_len * kv_dim;
-            self.launch_attn(
-                &qkv.slice(..q_dim),
-                &kb.slice(cached.clone()),
-                &vb.slice(cached),
-                &mut attn.slice_mut(..),
-                &mut scores.slice_mut(..),
-                seq_len,
-                shape,
-            )?;
-            self.launch_w(
-                self.dev(&k.o),
+            self.launch_wq(
+                wo,
                 &attn.slice(..),
+                aq,
                 &mut tmp.slice_mut(..),
                 n_embd,
                 q_dim,
-                1,
+                nt,
             )?;
-            self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n_embd)?;
-            self.launch_rms_norm(
+            self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n)?;
+            let ffn_in = [self.dev(&k.ffn[0]), self.dev(&k.ffn[1])];
+            let fq = self.launch_rms_norm_for(
                 &x.slice(..),
                 &self.norm(&k.ffn_norm),
                 &mut xn.slice_mut(..),
+                scratch,
+                ffn_in,
                 n_embd,
-                1,
+                nt,
                 eps,
             )?;
-            self.ffn_dev(
+            self.ffn_dev_in(
                 &k.ffn,
                 &xn.slice(..),
+                fq,
+                Some(&*scratch),
+                (&mut *gy, &mut *uy),
                 &mut tmp.slice_mut(..),
-                layer.gate.rows,
-                n_embd,
-                1,
+                (layer.gate.rows, n_embd, nt),
             )?;
-            self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n_embd)?;
+            self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n)?;
         }
-        self.stream.memcpy_dtod(&x, &mut out.slice_mut(..n_embd))?;
-        self.stream.clone_dtoh(&out)
+        if let Some(h) = head {
+            // The final norm, quantized for the head as the layers' norms
+            // are, then the logits after the new cache rows.
+            let w = self.dev(&h.output);
+            let hq = self.launch_rms_norm_for(
+                &x.slice(..),
+                &self.norm(&h.norm),
+                &mut xn.slice_mut(..),
+                scratch,
+                [w],
+                n_embd,
+                nt,
+                h.eps,
+            )?;
+            let at = n + n_layers * 2 * rows;
+            let logits = &mut out.slice_mut(at..at + nt * h.vocab);
+            self.launch_wq(w, &xn.slice(..), hq, logits, h.vocab, n_embd, nt)?;
+        }
+        self.stream
+            .memcpy_dtod(&x.slice(..n), &mut out.slice_mut(..n))
+    }
+
+    /// The new rows `k` and `v` into the layer caches `kc` and `vc` from the
+    /// row `*seqd` on, and into `out` as `[k | v]`.
+    fn launch_kv_append(
+        &self,
+        (k, v): (&CudaView<f32>, &CudaView<f32>),
+        kc: &mut CudaViewMut<f32>,
+        vc: &mut CudaViewMut<f32>,
+        out: &mut CudaViewMut<f32>,
+        kv_dim: usize,
+        seqd: &CudaView<i32>,
+    ) -> Result<(), DriverError> {
+        let rows = k.len();
+        assert!(v.len() == rows && out.len() >= 2 * rows && seqd.len() == 1);
+        let (rows_i, kv_dim_i) = (rows as i32, kv_dim as i32);
+        let mut b = self.stream.launch_builder(&self.kv_append);
+        b.arg(k).arg(v).arg(kc).arg(vc).arg(out);
+        b.arg(&rows_i).arg(&kv_dim_i).arg(seqd);
+        // SAFETY: argument types and order match `kv_append`; k, v and out
+        // sized as asserted, and the caller keeps *seqd * kv_dim + rows
+        // within kc and vc (decode_tokens checks seq + n_tok <= cap).
+        unsafe { b.launch(elementwise_cfg(rows)) }?;
+        Ok(())
     }
 
     /// RoPE in place on `n_heads` consecutive heads of `x`.
+    /// The position is `offset` plus `*posd`.
     fn launch_rope(
         &self,
         x: &mut CudaViewMut<f32>,
         n_heads: usize,
         head_dim: usize,
-        position: usize,
+        offset: usize,
         theta: f32,
+        posd: &CudaView<i32>,
     ) -> Result<(), DriverError> {
         let pairs = n_heads * head_dim / 2;
-        assert!(x.len() >= n_heads * head_dim);
-        let (nh, hd, pos) = (n_heads as i32, head_dim as i32, position as i32);
+        assert!(x.len() >= n_heads * head_dim && posd.len() == 1);
+        let (nh, hd, pos) = (n_heads as i32, head_dim as i32, offset as i32);
         let mut b = self.stream.launch_builder(&self.rope);
-        b.arg(x).arg(&nh).arg(&hd).arg(&pos).arg(&theta);
+        b.arg(x).arg(&nh).arg(&hd).arg(&pos).arg(&theta).arg(posd);
         // SAFETY: argument types and order match `rope_pairs`; x holds
         // n_heads * head_dim elements (asserted).
         unsafe { b.launch(elementwise_cfg(pairs)) }?;
         Ok(())
     }
 
-    /// Copy `kv` (K then V) to the cache rows and to `out`.
-    fn launch_kv_store(
-        &self,
-        kv: &CudaView<f32>,
-        k_row: &mut CudaViewMut<f32>,
-        v_row: &mut CudaViewMut<f32>,
-        out: &mut CudaViewMut<f32>,
-        kv_dim: usize,
-    ) -> Result<(), DriverError> {
-        assert!(kv.len() >= 2 * kv_dim && out.len() >= 2 * kv_dim);
-        assert!(k_row.len() >= kv_dim && v_row.len() >= kv_dim);
-        let d = kv_dim as i32;
-        let mut b = self.stream.launch_builder(&self.kv_store);
-        b.arg(kv).arg(k_row).arg(v_row).arg(out).arg(&d);
-        // SAFETY: argument types and order match `kv_store`; sizes asserted.
-        unsafe { b.launch(elementwise_cfg(2 * kv_dim)) }?;
-        Ok(())
-    }
-
-    /// Attention of the query heads in `q` over `seq_len` rows of `k`, `v`.
+    /// Attention of the query heads in `q` over the first `offset +
+    /// *seqd` rows of the layer caches `k`, `v` (rows `kv_dim` floats),
+    /// into `out`, and quantized into `outq` from the offset given too if
+    /// given (head_dim a multiple of 32). `scores` holds `stride` floats
+    /// per head; the caller keeps the row count within `stride` and the
+    /// caches (decode_tokens checks seq + n_tok <= cap).
     #[allow(clippy::too_many_arguments)]
     fn launch_attn(
         &self,
         q: &CudaView<f32>,
-        k: &CudaView<f32>,
-        v: &CudaView<f32>,
+        (k, v): (&CudaView<f32>, &CudaView<f32>),
         out: &mut CudaViewMut<f32>,
-        scores: &mut CudaViewMut<f32>,
-        seq_len: usize,
+        outq: Option<(&Q8Input, usize)>,
+        (scores, stride): (&mut CudaViewMut<f32>, usize),
+        (offset, seqd): (usize, &CudaView<i32>),
         shape: &DecodeShape,
     ) -> Result<(), DriverError> {
         let (n_head, n_head_kv, head_dim) = (shape.n_head, shape.n_head_kv, shape.head_dim);
         let kv_dim = n_head_kv * head_dim;
         assert!(q.len() >= n_head * head_dim && out.len() >= n_head * head_dim);
-        assert!(k.len() >= seq_len * kv_dim && v.len() >= seq_len * kv_dim);
-        assert!(scores.len() >= n_head * seq_len);
+        assert!(k.len() >= stride * kv_dim && v.len() >= stride * kv_dim);
+        assert!(scores.len() >= n_head * stride && seqd.len() == 1);
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let (sl, nh, nkv, hd) = (
-            seq_len as i32,
+        let (sl, st, nh, nkv, hd) = (
+            offset as i32,
+            stride as i32,
             n_head as i32,
             n_head_kv as i32,
             head_dim as i32,
         );
+        let q_dim = n_head * head_dim;
+        let views = outq.map(|(xq, at)| {
+            assert!(head_dim.is_multiple_of(32) && xq.q.len() >= at + q_dim);
+            (
+                xq.q.slice(at..at + q_dim),
+                xq.d.slice(at / 32..(at + q_dim) / 32),
+            )
+        });
+        let null = 0u64;
         let mut b = self.stream.launch_builder(&self.attn);
         b.arg(q).arg(k).arg(v).arg(out).arg(scores);
-        b.arg(&sl).arg(&sl).arg(&nh).arg(&nkv).arg(&hd).arg(&scale);
+        b.arg(&sl).arg(&st).arg(&nh).arg(&nkv).arg(&hd).arg(&scale);
+        match &views {
+            Some((oq, od)) => b.arg(oq).arg(od),
+            None => b.arg(&null).arg(&null),
+        };
+        b.arg(seqd);
         let cfg = LaunchConfig {
             grid_dim: (n_head as u32, 1, 1),
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: argument types and order match `attn_decode` (one block per
-        // head, scores stride = seq_len); sizes asserted above.
+        // head; outq and outd null or q_dim bytes and q_dim / 32 scales);
+        // sizes asserted above, the row count kept within them by the caller.
         unsafe { b.launch(cfg) }?;
         Ok(())
     }
@@ -1649,11 +2327,30 @@ fn to_f16(src: &[f32], dst: &mut [half::f16]) -> bool {
     !overflow.into_inner()
 }
 
-fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name).ok()?.trim().parse().ok()
+/// A setting given as one number or several separated by commas. `None` if it
+/// isn't set.
+fn env_list(name: &str) -> Result<Option<Vec<usize>>, String> {
+    let Ok(v) = std::env::var(name) else {
+        return Ok(None);
+    };
+    parse_list(&v).map_err(|e| format!("{name}={v}: {e}"))
 }
 
-fn init() -> Result<CudaGpu, String> {
+fn parse_list(v: &str) -> Result<Option<Vec<usize>>, String> {
+    if v.trim().is_empty() {
+        return Ok(None);
+    }
+    v.split(',')
+        .map(|n| {
+            n.trim()
+                .parse()
+                .map_err(|_| format!("{n:?} is not a number"))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+fn init() -> Result<Vec<CudaGpu>, String> {
     if std::env::var_os("SSD_LLM_NO_CUDA").is_some_and(|v| !v.is_empty() && v != "0") {
         return Err("disabled by SSD_LLM_NO_CUDA".into());
     }
@@ -1662,9 +2359,9 @@ fn init() -> Result<CudaGpu, String> {
     // driver installed); treat that as "no GPU" without printing a panic.
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let result = std::panic::catch_unwind(init_device);
+    let result = std::panic::catch_unwind(init_devices);
     std::panic::set_hook(prev_hook);
-    let gpu = match result {
+    let gpus = match result {
         Ok(r) => r?,
         Err(p) => {
             let msg = p
@@ -1675,8 +2372,10 @@ fn init() -> Result<CudaGpu, String> {
             return Err(format!("CUDA libraries could not be loaded: {msg}"));
         }
     };
-    tracing::debug!("CUDA backend ready: {}", gpu.description());
-    Ok(gpu)
+    for gpu in &gpus {
+        tracing::debug!("CUDA backend ready: {}", gpu.description());
+    }
+    Ok(gpus)
 }
 
 /// The Windows CUDA installer doesn't always put the toolkit's DLL folder on
@@ -1731,25 +2430,87 @@ fn newest_default_cuda_dir() -> Option<std::path::PathBuf> {
         .map(|(_, name)| base.join(name))
 }
 
-fn init_device() -> Result<CudaGpu, String> {
-    let ordinal = env_usize("SSD_LLM_CUDA_DEVICE").unwrap_or(0);
+/// Set up the GPUs `SSD_LLM_CUDA_DEVICE` names, or all of them with the most
+/// free VRAM first. One that can't be used is left out with a warning; it is
+/// an error only if none is left.
+fn init_devices() -> Result<Vec<CudaGpu>, String> {
     let count = CudaContext::device_count().map_err(|e| format!("CUDA driver: {e}"))?;
     if count <= 0 {
         return Err("no CUDA devices found".into());
     }
-    if ordinal >= count as usize {
+    let count = count as usize;
+    let chosen = env_list("SSD_LLM_CUDA_DEVICE")?;
+    let budgets = env_list("SSD_LLM_CUDA_VRAM_MB")?;
+    if let Some(o) = chosen.iter().flatten().find(|&&o| o >= count) {
         return Err(format!(
-            "SSD_LLM_CUDA_DEVICE={ordinal} but only {count} device(s) present"
+            "SSD_LLM_CUDA_DEVICE names GPU {o} but only {count} device(s) present"
         ));
     }
-    let ctx = CudaContext::new(ordinal).map_err(|e| format!("CUDA context: {e}"))?;
+    let mut errors = Vec::new();
+    let mut found = Vec::new();
+    for ordinal in chosen.clone().unwrap_or_else(|| (0..count).collect()) {
+        let ctx = CudaContext::new(ordinal)
+            .and_then(|ctx| ctx.mem_get_info().map(|(free, _)| (ordinal, ctx, free)));
+        match ctx {
+            Ok(c) => found.push(c),
+            Err(e) => errors.push(format!("GPU {ordinal}: CUDA context: {e}")),
+        }
+    }
+    if chosen.is_none() {
+        found.sort_by_key(|&(_, _, free)| std::cmp::Reverse(free));
+    }
+    // A GPU named more than once shares its free VRAM between its entries.
+    let budget = |i: usize, ordinal: usize, free: usize| match budgets.as_deref() {
+        Some(b) => b.get(i).or(b.last()).map_or(0, |mb| mb << 20),
+        None => {
+            let shares = found.iter().filter(|f| f.0 == ordinal).count();
+            free.saturating_sub(VRAM_RESERVE) / shares.max(1)
+        }
+    };
+    // Compiling the kernels takes a while: set the GPUs up side by side.
+    let built: Vec<(usize, Result<CudaGpu, String>)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = found
+            .iter()
+            .enumerate()
+            .map(|(i, (ordinal, ctx, free))| {
+                let budget = budget(i, *ordinal, *free);
+                (*ordinal, s.spawn(move || init_device(ctx.clone(), budget)))
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|(o, j)| (o, j.join().unwrap_or_else(|p| std::panic::resume_unwind(p))))
+            .collect()
+    });
+    let mut gpus = Vec::new();
+    for (ordinal, gpu) in built {
+        match gpu {
+            Ok(mut gpu) => {
+                gpu.index = gpus.len();
+                gpus.push(gpu);
+            }
+            Err(e) => errors.push(format!("GPU {ordinal}: {e}")),
+        }
+    }
+    if gpus.is_empty() {
+        return Err(errors.join("; "));
+    }
+    for e in errors {
+        warn!("CUDA: not using {e}");
+    }
+    Ok(gpus)
+}
+
+/// Set up one GPU with `budget` bytes for weights.
+fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> {
+    ctx.bind_to_thread()
+        .map_err(|e| format!("CUDA context: {e}"))?;
     let name = ctx.name().unwrap_or_else(|_| "NVIDIA GPU".into());
     let attr = |a| ctx.attribute(a).map_err(|e| format!("device query: {e}"));
     let cc = (
         attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
         attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
     );
-    let (free, total) = ctx.mem_get_info().map_err(|e| format!("VRAM query: {e}"))?;
+    let (_, total) = ctx.mem_get_info().map_err(|e| format!("VRAM query: {e}"))?;
 
     let module = load_kernels(&ctx, cc)?;
     let load = |n: &str| {
@@ -1764,8 +2525,8 @@ fn init_device() -> Result<CudaGpu, String> {
     let add = load("add_inplace")?;
     let rms_norm = load("rms_norm_rows")?;
     let rope = load("rope_pairs")?;
-    let kv_store = load("kv_store")?;
     let attn = load("attn_decode")?;
+    let kv_append = load("kv_append")?;
     let g4 = Gemma4Kernels {
         gelu_mul: load("gelu_mul")?,
         rms_plain: load("rms_norm_plain")?,
@@ -1777,25 +2538,31 @@ fn init_device() -> Result<CudaGpu, String> {
         attn_split: load("attn_split")?,
         attn_combine: load("attn_combine")?,
     };
+    let quantize_q8 = load("quantize_q8")?;
+    let rms_norm_q8 = load("rms_norm_rows_q8")?;
+    let silu_mul_q8 = load("silu_mul_q8")?;
     let qkernels = QFMT_NAMES
         .iter()
         .map(|n| {
-            Ok([
-                load(&format!("matvec_{n}"))?,
-                load(&format!("matmul_{n}"))?,
-                load(&format!("gmatvec_{n}"))?,
-            ])
+            Ok(QKernels {
+                matvec: load(&format!("matvec_{n}"))?,
+                gmatvec: load(&format!("gmatvec_{n}"))?,
+                mmq: [
+                    load(&format!("mmq1_{n}"))?,
+                    load(&format!("mmq2_{n}"))?,
+                    load(&format!("mmq4_{n}"))?,
+                    load(&format!("mmq8_{n}"))?,
+                ],
+            })
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let budget = env_usize("SSD_LLM_CUDA_VRAM_MB")
-        .map(|mb| mb << 20)
-        .unwrap_or_else(|| free.saturating_sub(VRAM_RESERVE));
-    // All work goes to this one stream, in order, so cudarc's cross-stream
+    // All of this GPU's work goes to this one stream, in order, so cudarc's cross-stream
     // event tracking would only add an event pair to every allocation. A
     // created stream (unlike the legacy default one) can be captured into a
     // CUDA graph, as the Gemma 4 decode does.
-    // SAFETY: no other stream of this context is ever used.
+    // SAFETY: no other stream of this context object is ever used, and no
+    // buffer is shared between GPUs.
     unsafe { ctx.disable_event_tracking() };
     let stream = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
     let staging = Staging::new(&ctx)
@@ -1803,6 +2570,7 @@ fn init_device() -> Result<CudaGpu, String> {
         .ok();
 
     let gpu = CudaGpu {
+        index: 0, // set by the caller
         name,
         compute_capability: cc,
         total_mem: total,
@@ -1818,10 +2586,13 @@ fn init_device() -> Result<CudaGpu, String> {
             add,
             rms_norm,
             rope,
-            kv_store,
             attn,
+            kv_append,
             g4,
             qkernels,
+            quantize_q8,
+            rms_norm_q8,
+            silu_mul_q8,
             cache: WeightCache::new(budget),
             rejected: HashSet::new(),
             staging,
@@ -1984,7 +2755,15 @@ fn self_test(gpu: &CudaGpu) -> Result<(), String> {
                 .project_q(&[m], &x[..n_tok * cols], n_tok)
                 .and_then(|mut v| v.pop())
                 .ok_or_else(|| format!("self-test: {dtype:?} matmul did not run on the GPU"))?;
-            if !close(&got, &want) {
+            // The inputs are multiplied as int8, whose rounding (under 1% of
+            // the output's scale) the CPU doesn't share.
+            let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            let ok = got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| (a - b).abs() <= 2e-2 * scale);
+            if !ok {
                 return Err(format!(
                     "self-test: GPU {dtype:?} matmul does not match the CPU"
                 ));
@@ -2033,6 +2812,68 @@ mod tests {
                 (g - w).abs() <= 1e-3 + 1e-4 * w.abs(),
                 "mismatch at {i}: gpu={g} cpu={w}"
             );
+        }
+    }
+
+    /// GPUs before compute capability 6.1 have no `__dp4a`: the kernels
+    /// must still compile there, and the byte-by-byte `dp4a` they use
+    /// instead must give the same integers.
+    #[test]
+    fn test_cuda_dp4a_fallback_matches() {
+        use cudarc::nvrtc::Ptx;
+        let Some(g) = gpu() else { return };
+        let (major, minor) = g.compute_capability;
+        let sm = format!("sm_{major}{minor}");
+        let fallback_src = |src: &str| format!("#define SSD_LLM_DP4A_FALLBACK\n{src}");
+        // Every kernel compiles without __dp4a.
+        compile_cubin(&fallback_src(KERNELS), &sm).expect("kernels without __dp4a");
+
+        // The helper alone, both ways, on the same inputs.
+        let start = KERNELS.find("__device__ __forceinline__ int dp4a").unwrap();
+        let end = start + KERNELS[start..].find("#endif").unwrap();
+        let end = end + KERNELS[end..].find('}').unwrap() + 1;
+        let src = format!(
+            "{}\nextern \"C\" __global__ void dp4a_check(const int* a, const int* b, \
+             int* out, int n) {{ int i = blockIdx.x * blockDim.x + threadIdx.x; \
+             if (i < n) out[i] = dp4a(a[i], b[i], i - n / 2); }}",
+            &KERNELS[start..end]
+        );
+        let n = 4096usize;
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as i32
+        };
+        let a: Vec<i32> = (0..n).map(|_| next()).collect();
+        let b: Vec<i32> = (0..n).map(|_| next()).collect();
+        let want: Vec<i32> = (0..n)
+            .map(|i| {
+                let (x, y) = (a[i].to_le_bytes(), b[i].to_le_bytes());
+                (0..4).fold(i as i32 - n as i32 / 2, |c, k| {
+                    c + (x[k] as i8 as i32) * (y[k] as i8 as i32)
+                })
+            })
+            .collect();
+        let inner = g.inner.lock().unwrap();
+        for fallback in [false, true] {
+            let src = if fallback {
+                fallback_src(&src)
+            } else {
+                src.clone()
+            };
+            let bin = compile_cubin(&src, &sm).unwrap();
+            let module = inner.ctx.load_module(Ptx::from_binary(bin)).unwrap();
+            let f = module.load_function("dp4a_check").unwrap();
+            let st = &inner.stream;
+            let (da, db) = (st.clone_htod(&a).unwrap(), st.clone_htod(&b).unwrap());
+            let mut out = st.alloc_zeros::<i32>(n).unwrap();
+            let n_arg = n as i32;
+            let mut l = st.launch_builder(&f);
+            l.arg(&da).arg(&db).arg(&mut out).arg(&n_arg);
+            unsafe { l.launch(LaunchConfig::for_num_elems(n as u32)) }.unwrap();
+            assert_eq!(st.clone_dtoh(&out).unwrap(), want, "fallback: {fallback}");
         }
     }
 
@@ -2197,8 +3038,8 @@ mod tests {
         }
     }
 
-    /// Every format, for one token (matvec kernel), fewer tokens than a
-    /// tile, and more than one tile with a partial last one.
+    /// Every format, for one token, fewer tokens than a tile, and more than
+    /// one tile with a partial last one.
     #[test]
     fn test_cuda_quantized_matmul_matches_cpu() {
         let Some(g) = gpu() else { return };
@@ -2213,15 +3054,60 @@ mod tests {
                     rows,
                     cols,
                 };
-                for n_tok in [1, 5, 13] {
+                for n_tok in [1, 2, 3, 5, 13] {
                     let xs = data_n(n_tok * cols, 7 + n_tok as u32);
                     let got = g.project_q(&[m], &xs, n_tok).expect("ran on GPU");
+                    // The inputs are multiplied as int8.
                     assert_close_scaled(
                         &got[0],
-                        &qmatmul_cpu(&m, &xs, n_tok),
+                        &qmatmul_cpu(&m, &q8_round(&xs), n_tok),
                         &format!("{dtype:?}, {rows}x{cols}, {n_tok} tokens"),
                     );
                 }
+            }
+        }
+    }
+
+    /// The inputs the `mmq*_` kernels see: x in blocks of 32 rounded to
+    /// int8 steps of max |x| / 127, as `quantize_q8` rounds them.
+    fn q8_round(xs: &[f32]) -> Vec<f32> {
+        xs.chunks(32)
+            .flat_map(|b| {
+                let d = b.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
+                b.iter().map(move |&v| {
+                    if d == 0.0 {
+                        0.0
+                    } else {
+                        (v / d).round_ties_even() * d
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// A token's result is the same whatever the number of tokens in the
+    /// call, one included, so a draft is checked with the same numbers
+    /// however many drafts there are, and as plain decoding computes it.
+    #[test]
+    fn test_cuda_quantized_batches_agree_exactly() {
+        let Some(g) = gpu() else { return };
+        let (rows, cols) = (301, 1280);
+        for (i, dtype) in QUANT_TYPES.into_iter().enumerate() {
+            let data = random_quant_matrix(dtype, rows, cols, 90 + i as u64);
+            let m = QMatrix {
+                data: &data,
+                dtype,
+                rows,
+                cols,
+            };
+            let xs = data_n(16 * cols, 11);
+            let all = g.project_q(&[m], &xs, 16).expect("ran on GPU").remove(0);
+            for n_tok in [1, 2, 3, 4, 7, 8, 9] {
+                let part = g
+                    .project_q(&[m], &xs[..n_tok * cols], n_tok)
+                    .expect("ran on GPU")
+                    .remove(0);
+                assert_eq!(part[..], all[..n_tok * rows], "{dtype:?}, {n_tok} tokens");
             }
         }
     }
@@ -2254,7 +3140,8 @@ mod tests {
         let xs = data(3 * cols, 3);
         let got = g.project_q(&ms, &xs, 3).expect("ran on GPU");
         for (m, y) in ms.iter().zip(&got) {
-            assert_close_scaled(y, &qmatmul_cpu(m, &xs, 3), &format!("{:?}", m.dtype));
+            let want = qmatmul_cpu(m, &q8_round(&xs), 3);
+            assert_close_scaled(y, &want, &format!("{:?}", m.dtype));
         }
     }
 
@@ -2278,7 +3165,7 @@ mod tests {
                     let got = g.project_q(&[m], &xs, n_tok).expect("ran on GPU");
                     assert_close_scaled(
                         &got[0],
-                        &qmatmul_cpu(&m, &xs, n_tok),
+                        &qmatmul_cpu(&m, &q8_round(&xs), n_tok),
                         &format!("{dtype:?}, {rows}x{cols}, {n_tok} tokens"),
                     );
                 }
@@ -2334,21 +3221,28 @@ mod tests {
             rows: n_embd,
             cols: n_ff,
         };
-        let dec = |m: &QMatrix| {
-            crate::model::dequant::dequantize(m.data, m.dtype, m.rows * m.cols).unwrap()
-        };
+        // Each projection's input is rounded to int8, which the reference
+        // does too; a rounding step that the GPU's and CPU's SiLU put on
+        // different sides is all that is left between them.
         for n_tok in [1, 4] {
             let xs = data(n_tok * n_embd, 24);
             let got = g.ffn_q(&gate, &up, &down, &xs, n_tok).expect("ran on GPU");
-            let want = crate::metal::compute::feed_forward_batched_f32_cpu(
-                &xs,
-                n_tok,
-                &dec(&gate),
-                &dec(&up),
-                &dec(&down),
-                n_embd,
-            );
-            assert_close_scaled(&got, &want, &format!("FFN, {n_tok} tokens"));
+            let xq = q8_round(&xs);
+            let gy = qmatmul_cpu(&gate, &xq, n_tok);
+            let uy = qmatmul_cpu(&up, &xq, n_tok);
+            let h: Vec<f32> = gy
+                .iter()
+                .zip(&uy)
+                .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+                .collect();
+            let want = qmatmul_cpu(&down, &q8_round(&h), n_tok);
+            let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-3 * scale,
+                    "FFN, {n_tok} tokens, at {i}: {a} vs {b}"
+                );
+            }
         }
     }
 
@@ -2487,6 +3381,92 @@ mod tests {
         }
     }
 
+    /// Time per call of the quantized kernels for 1..16 tokens, relative to
+    /// one token.
+    /// `cargo test --release --features cuda bench_quant_tokens -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_quant_tokens() {
+        let Some(g) = gpu() else { return };
+        for (dtype, rows, cols) in [
+            (GgmlType::Q4_0, 11008, 4096),
+            (GgmlType::Q4K, 14336, 4096),
+            (GgmlType::Q6K, 14336, 4096),
+            (GgmlType::Q8_0, 4096, 4096),
+            (GgmlType::Q5K, 14336, 4096),
+            // TinyLlama's shapes.
+            (GgmlType::Q4K, 2048, 2048),
+            (GgmlType::Q4K, 256, 2048),
+            (GgmlType::Q4K, 5632, 2048),
+            (GgmlType::Q6K, 2048, 5632),
+        ] {
+            // Several matrices, more than the L2 cache holds, used in turn
+            // as a model's layers are.
+            let datas: Vec<_> = (0..8)
+                .map(|i| random_quant_matrix(dtype, rows, cols, i + 1))
+                .collect();
+            let ms: Vec<_> = datas
+                .iter()
+                .map(|data| QMatrix {
+                    data,
+                    dtype,
+                    rows,
+                    cols,
+                })
+                .collect();
+            let mut line = format!("{dtype:?} {rows}x{cols}:");
+            let mut one = 0.0;
+            // 0: one token with the float kernel.
+            for n_tok in [0, 1, 2, 4, 8, 16] {
+                let float = n_tok == 0;
+                let n_tok = n_tok.max(1);
+                let x = data_n(cols * n_tok, 2);
+                // Kernels only: project_q would also hash the matrix in a test build.
+                let per = g
+                    .run(|g| {
+                        let mut ks = Vec::new();
+                        for m in &ms {
+                            ks.push(g.resident_q(m)?.expect("fits"));
+                        }
+                        let x_dev = g.stream.clone_htod(&x)?;
+                        // Quantized once, as decoding does in the norm before.
+                        let xq = g.q8_input(n_tok * cols)?;
+                        g.quantize(&x_dev.slice(..), &xq, n_tok * cols)?;
+                        let mut y = g.stream.alloc_zeros::<f32>(n_tok * rows)?;
+                        let mut go = |g: &Inner, i: usize| {
+                            let k = &ks[i % ks.len()];
+                            let w = g.dev(k);
+                            let (x, y) = (&x_dev.slice(..), &mut y.slice_mut(..));
+                            match w {
+                                DevWeight::Quant { buf, fmt } if float => {
+                                    let mv = &g.qkernels[*fmt as usize].matvec;
+                                    g.launch_matvec_q((mv, *fmt), buf, x, y, rows, cols)
+                                }
+                                _ => g.launch_wq(w, x, Some(&xq), y, rows, cols, n_tok),
+                            }
+                        };
+                        go(g, 0)?;
+                        g.stream.synchronize()?;
+                        let n = 200;
+                        let t = std::time::Instant::now();
+                        for i in 0..n {
+                            go(g, i)?;
+                        }
+                        g.stream.synchronize()?;
+                        Ok(Some(t.elapsed().as_secs_f64() / n as f64))
+                    })
+                    .unwrap();
+                if float {
+                    one = per;
+                    line += &format!("  f1: {:.3} ms", per * 1e3);
+                } else {
+                    line += &format!("  {n_tok}: {:.3} ms ({:.2}x)", per * 1e3, per / one);
+                }
+            }
+            eprintln!("{line}");
+        }
+    }
+
     #[test]
     fn test_has_quant_kernel_matches_the_kernel_formats() {
         for dtype in [
@@ -2507,6 +3487,38 @@ mod tests {
                 "{dtype:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_device_and_budget_lists() {
+        assert_eq!(parse_list("1"), Ok(Some(vec![1])));
+        assert_eq!(parse_list(" 1, 0 "), Ok(Some(vec![1, 0])));
+        assert_eq!(parse_list(""), Ok(None));
+        assert!(parse_list("0,x").is_err());
+        assert!(parse_list("0,").is_err());
+    }
+
+    /// Each GPU keeps its own weights.
+    #[test]
+    fn test_cuda_gpus_have_separate_caches() {
+        for (i, g) in CudaGpu::all().iter().enumerate() {
+            assert_eq!(g.index(), i);
+        }
+        let [a, b, ..] = CudaGpu::all() else {
+            eprintln!("skipping: one GPU (SSD_LLM_CUDA_DEVICE=0,0 makes it two)");
+            return;
+        };
+        let data = random_quant_matrix(GgmlType::Q4K, 64, 512, 77);
+        let m = QMatrix {
+            data: &data,
+            dtype: GgmlType::Q4K,
+            rows: 64,
+            cols: 512,
+        };
+        assert!(b.ensure_resident(&[m]));
+        assert!(b.is_resident(&[m]) && !a.is_resident(&[m]));
+        b.evict(&[m]);
+        assert!(!b.is_resident(&[m]));
     }
 
     #[test]

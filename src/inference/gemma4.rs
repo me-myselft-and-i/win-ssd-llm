@@ -19,10 +19,11 @@
 //! The model shares the Qwen3-Next path's state, sessions and server
 //! support; see [`crate::inference::qwen3next::Model`].
 
+use crate::cuda::{CudaGpu, GpuSlot};
 use crate::inference::qmatmul::{project_cpu, QMat};
 use crate::inference::qwen3next::{
-    gpu_for, gpu_prefix, print_gpu_split, project, rms_norm, softmax, take2, LayerState, State,
-    PREFILL_CHUNK,
+    gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax, take2, LayerState,
+    State, PREFILL_CHUNK,
 };
 use crate::metal::compute::dot_f32_lanes as dot;
 use crate::model::dequant::{dequantize, dequantize_into};
@@ -207,8 +208,8 @@ struct Layer<'a> {
     post_ffn_norm: Vec<f32>,
     ple: Option<LayerPle<'a>>,
     out_scale: f32,
-    /// Whether its projections run on the GPU (see [`plan_gpu_layers`]).
-    gpu: bool,
+    /// The GPU its projections run on (see [`plan_gpu_layers`]).
+    gpu: GpuSlot,
 }
 
 impl<'a> Layer<'a> {
@@ -225,17 +226,21 @@ impl<'a> Layer<'a> {
     }
 }
 
-/// Plan which layers run on the GPU (see [`gpu_prefix`]).
-fn plan_gpu_layers(layers: &mut [Layer]) -> Option<usize> {
-    let n = gpu_prefix(layers.iter().map(|l| l.gpu_matrices()))?;
-    layers[..n].iter_mut().for_each(|l| l.gpu = true);
-    Some(n)
+/// Plan which layers run on which GPU (see [`gpu_prefix`]).
+fn plan_gpu_layers(layers: &mut [Layer]) -> Option<Vec<&'static CudaGpu>> {
+    let placed = gpu_prefix(layers.iter().map(|l| (l.gpu_matrices(), 0)))?;
+    for (l, &gpu) in layers.iter_mut().zip(&placed) {
+        l.gpu = Some(gpu);
+    }
+    Some(placed)
 }
 
 pub struct Gemma4<'a> {
     pub cfg: Config,
     embd: QMat<'a>,
     output: QMat<'a>,
+    /// The GPU the output head runs on.
+    output_gpu: GpuSlot,
     output_norm: Vec<f32>,
     /// Per-layer token embeddings (n_layer × n_embd_per_layer per token),
     /// the projection of the embedding added to them, and its norm.
@@ -245,8 +250,10 @@ pub struct Gemma4<'a> {
     freqs: Vec<f64>,
     freqs_swa: Vec<f64>,
     vocab: usize,
-    /// The whole model for the GPU decode, when every layer is on the GPU.
-    gpu: Option<crate::cuda::Gemma4Weights<'a>>,
+    /// The whole model for the GPU decode, and the GPU, when one GPU has
+    /// every layer. (Split over several, the layers run one at a time: the
+    /// last ones read the caches of earlier ones, which may be elsewhere.)
+    gpu: Option<(&'static CudaGpu, crate::cuda::Gemma4Weights<'a>)>,
     /// The VRAM copy of the caches the GPU decode last worked on.
     gpu_kv: std::sync::Mutex<crate::cuda::Gemma4Kv>,
 }
@@ -423,7 +430,7 @@ impl<'a> Gemma4<'a> {
                 post_ffn_norm: vec(&n("post_ffw_norm.weight"), e)?,
                 ple: layer_ple,
                 out_scale,
-                gpu: false,
+                gpu: None,
             });
         }
 
@@ -438,9 +445,13 @@ impl<'a> Gemma4<'a> {
         let freqs_swa = rope_freqs(c.rope_dims_swa, c.rope_theta_swa, &[]);
 
         let mut gpu = None;
-        if let Some(n) = plan_gpu_layers(&mut layers) {
-            if n == layers.len() {
-                gpu = Some(crate::cuda::Gemma4Weights {
+        let mut output_gpu = None;
+        if let Some(placed) = plan_gpu_layers(&mut layers) {
+            let only = placed
+                .first()
+                .filter(|g| placed.iter().all(|p| p.index() == g.index()));
+            if let Some(&only) = only.filter(|_| placed.len() == layers.len()) {
+                let weights = crate::cuda::Gemma4Weights {
                     layers: glayers,
                     output_norm: norm_mat("output_norm.weight", e)?,
                     output: output.gpu(),
@@ -457,17 +468,26 @@ impl<'a> Gemma4<'a> {
                     freqs: freqs.clone(),
                     freqs_swa: freqs_swa.clone(),
                     softcap: c.softcap,
-                });
+                };
+                gpu = Some((only, weights));
             }
-            print_gpu_split(n, layers.len());
-            if let Some(gpu) = gpu_for(&[output]) {
-                gpu.ensure_resident(&[output.gpu()]);
-            }
+            print_gpu_split(&placed, layers.len());
+            // The whole-token decode computes the head on its GPU: put it
+            // there if it fits, else on the first GPU with room.
+            output_gpu = gpu
+                .as_ref()
+                .map(|&(only, _)| only)
+                .filter(|g| {
+                    crate::cuda::has_quant_kernel(output.dtype)
+                        && g.ensure_resident(&[output.gpu()])
+                })
+                .or_else(|| place_output(output));
         }
 
         Ok(Self {
             embd,
             output,
+            output_gpu,
             output_norm: vec("output_norm.weight", e)?,
             ple,
             layers,
@@ -527,7 +547,7 @@ impl<'a> Gemma4<'a> {
         token: u32,
         want_logits: bool,
     ) -> Result<Option<Option<Vec<f32>>>> {
-        let (Some(w), Some(gpu)) = (&self.gpu, crate::cuda::CudaGpu::global()) else {
+        let Some((gpu, w)) = &self.gpu else {
             return Ok(None);
         };
         let x = self.embed(&[token])?;
@@ -669,7 +689,7 @@ impl<'a> Gemma4<'a> {
         }
         let mut h = x[(n - 1) * e..].to_vec();
         rms_norm(&mut h, &self.output_norm, c.eps);
-        let mut logits = project(true, &[self.output], &h, 1)?.remove(0);
+        let mut logits = project(self.output_gpu, &[self.output], &h, 1)?.remove(0);
         if let Some(cap) = c.softcap {
             logits.iter_mut().for_each(|l| *l = cap * (*l / cap).tanh());
         }

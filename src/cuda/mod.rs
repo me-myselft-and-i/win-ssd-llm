@@ -19,14 +19,22 @@
 //! the GPU can't (or shouldn't) do the work, and the caller falls back to the
 //! existing CPU path.
 //!
+//! With several GPUs, the layers go on the one with the most free VRAM until
+//! it is full, then on the next (see `placement.rs`). Every GPU has its own
+//! context, kernels and weight cache ([`CudaGpu::all`]).
+//!
 //! Environment variables:
 //! - `SSD_LLM_NO_CUDA=1`      disable the backend
-//! - `SSD_LLM_CUDA_DEVICE=N`  device ordinal (default 0)
-//! - `SSD_LLM_CUDA_VRAM_MB=N` weight-cache budget (default: free VRAM − 1 GiB)
+//! - `SSD_LLM_CUDA_DEVICE=N[,N…]` the GPUs to use, in this order (default:
+//!   all, the one with the most free VRAM first). Naming a GPU twice treats
+//!   it as two, which is how the split is tested on one GPU.
+//! - `SSD_LLM_CUDA_VRAM_MB=N[,N…]` weight-cache budget of each GPU (default:
+//!   free VRAM − 1 GiB); the last number also applies to any GPUs after it
 //! - `SSD_LLM_GPU_LAYERS=N`   run at most the first N layers on the GPU (the
 //!   `--gpu-layers` option overrides it)
 
 pub mod cache;
+pub mod placement;
 
 use crate::model::gguf::GgmlType;
 use std::sync::OnceLock;
@@ -111,6 +119,27 @@ impl DecodeLayer<'_> {
     }
 }
 
+/// A Llama-style model's output head, for [`CudaGpu::decode_with_head`]:
+/// the final RMSNorm (an F32 tensor of one row of `n_embd`) and the
+/// vocabulary projection.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeHead<'a> {
+    pub norm: QMatrix<'a>,
+    pub output: QMatrix<'a>,
+    pub eps: f32,
+}
+
+impl DecodeHead<'_> {
+    /// Whether the shapes fit a model with `n_embd` dimensions.
+    pub fn fits(&self, n_embd: usize) -> bool {
+        (self.norm.rows, self.norm.cols) == (1, n_embd)
+            && self.norm.dtype == GgmlType::F32
+            && self.norm.is_well_formed()
+            && self.output.cols == n_embd
+            && self.output.is_well_formed()
+    }
+}
+
 /// The attention settings [`CudaGpu::decode_token`] needs.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeShape {
@@ -184,6 +213,15 @@ pub fn has_quant_kernel(dtype: GgmlType) -> bool {
     )
 }
 
+/// The GPU a layer (or another part of a model) is planned on; `None` for the
+/// CPU.
+pub type GpuSlot = Option<&'static CudaGpu>;
+
+/// Make the matrices in `ms` resident together on the first GPU they fit on.
+pub fn place(ms: &[QMatrix]) -> GpuSlot {
+    CudaGpu::all().iter().find(|g| g.ensure_resident(ms))
+}
+
 /// Matrices smaller than this many elements stay on the CPU.
 #[allow(dead_code)]
 pub const MIN_GPU_ELEMENTS: usize = 1 << 16;
@@ -222,6 +260,15 @@ mod stub {
     impl CudaGpu {
         pub fn global() -> Option<&'static CudaGpu> {
             None
+        }
+        pub fn all() -> &'static [CudaGpu] {
+            &[]
+        }
+        pub fn index(&self) -> usize {
+            unreachable!()
+        }
+        pub fn name(&self) -> &str {
+            unreachable!()
         }
         pub fn init_error() -> Option<String> {
             Some("built without the `cuda` feature".into())
@@ -326,11 +373,39 @@ mod stub {
             &self,
             _: &[super::DecodeLayer],
             _: &super::DecodeShape,
+            _: usize,
             _: &mut crate::inference::kv_cache::KvCache,
             _: &mut [f32],
             _: usize,
         ) -> bool {
             false
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_tokens(
+            &self,
+            _: &[super::DecodeLayer],
+            _: &super::DecodeShape,
+            _: usize,
+            _: &mut crate::inference::kv_cache::KvCache,
+            _: &mut [f32],
+            _: usize,
+            _: usize,
+        ) -> bool {
+            false
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_with_head(
+            &self,
+            _: &[super::DecodeLayer],
+            _: &super::DecodeShape,
+            _: usize,
+            _: &mut crate::inference::kv_cache::KvCache,
+            _: &mut [f32],
+            _: usize,
+            _: usize,
+            _: &super::DecodeHead,
+        ) -> Option<Option<Vec<f32>>> {
+            None
         }
         #[allow(clippy::too_many_arguments)]
         pub fn gemma4_decode(
