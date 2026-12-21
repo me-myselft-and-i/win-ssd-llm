@@ -116,6 +116,12 @@ impl<B> WeightCache<B> {
         self.budget_bytes
     }
 
+    /// Lower the budget to `bytes` (entries already over it stay until
+    /// evicted).
+    pub fn shrink_budget(&mut self, bytes: usize) {
+        self.budget_bytes = self.budget_bytes.min(bytes);
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

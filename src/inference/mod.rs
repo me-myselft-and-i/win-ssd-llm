@@ -18,6 +18,7 @@ pub mod kv_cache;
 pub mod lora;
 pub mod mmap_kv_cache;
 pub mod moe;
+pub mod muse_glimmer;
 pub mod output_head;
 pub mod paged_attention;
 pub mod perplexity;

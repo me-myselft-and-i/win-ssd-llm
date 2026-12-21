@@ -148,6 +148,117 @@ enum DevWeight {
     Norm(CudaSlice<f32>),
 }
 
+/// The weights one call multiplies with: resident in the weight cache, or
+/// uploaded for that call only, each just before its first use. Those go
+/// on the copy stream, which the compute stream waits for only before the
+/// work that reads them: so the CPU's part of uploading the next matrix
+/// (filling the pinned buffers) and the copy itself overlap with the GPU's
+/// work on the one before.
+enum CallWeights<'m> {
+    Resident(Vec<WeightKey>),
+    Once {
+        ms: Vec<QMatrix<'m>>,
+        held: Vec<std::cell::OnceCell<DevWeight>>,
+        /// The backend's staging buffers, taken for the call (see
+        /// [`Self::finish`]).
+        staging: std::cell::RefCell<Option<Staging>>,
+    },
+}
+
+impl<'m> CallWeights<'m> {
+    /// The weights of `ms`: resident (uploading them to the cache if they
+    /// fit), or with `once`, uploaded as they are used. `Ok(None)` if they
+    /// can't all be had.
+    fn new(g: &mut Inner, ms: &[QMatrix<'m>], once: bool) -> Result<Option<Self>, DriverError> {
+        if once {
+            if !ms.iter().all(|m| device_format(m).is_some()) {
+                return Ok(None);
+            }
+            return Ok(Some(Self::Once {
+                ms: ms.to_vec(),
+                held: ms.iter().map(|_| Default::default()).collect(),
+                staging: std::cell::RefCell::new(g.staging.take()),
+            }));
+        }
+        let mut keys = Vec::with_capacity(ms.len());
+        for m in ms {
+            match g.resident_q(m)? {
+                Some(k) => keys.push(k),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(Self::Resident(keys)))
+    }
+
+    /// Weight `i`, uploading it first if it is uploaded for the call and
+    /// hasn't been yet.
+    fn get<'s>(&'s self, g: &'s Inner, i: usize) -> Result<&'s DevWeight, DriverError> {
+        let (ms, held, staging) = match self {
+            Self::Resident(keys) => return Ok(g.dev(&keys[i])),
+            Self::Once { ms, held, staging } => (ms, held, staging),
+        };
+        if let Some(w) = held[i].get() {
+            return Ok(w);
+        }
+        let m = &ms[i];
+        let fmt = device_format(m).expect("checked by `new`");
+        let n = m.data.len() / 2;
+        // Allocated on the compute stream, so it is freed after the work
+        // that reads it; the copy stream waits for the allocation.
+        // SAFETY: written in full by the copy below.
+        let mut buf = unsafe { g.stream.alloc::<u16>(n) }?;
+        let event = || {
+            g.ctx.new_event(Some(
+                cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING,
+            ))
+        };
+        let allocated = event()?;
+        allocated.record(&g.stream)?;
+        g.copy.wait(&allocated)?;
+        match staging.borrow_mut().as_mut() {
+            Some(st) => {
+                let fill = |first: usize, dst: &mut [u16]| {
+                    bytes_to_u16(&m.data[2 * first..2 * (first + dst.len())], dst);
+                    true
+                };
+                match upload_staged_into(&g.copy, st, &mut buf, fill) {
+                    Ok(()) => {}
+                    Err(UploadError::Driver(e)) => return Err(e),
+                    Err(UploadError::NotFp16) => unreachable!("the fill accepts every value"),
+                }
+            }
+            None => {
+                let mut h = vec![0u16; n];
+                bytes_to_u16(m.data, &mut h);
+                // Waits for the copy: `h` is pageable memory.
+                g.copy.memcpy_htod(&h, &mut buf)?;
+            }
+        }
+        let copied = event()?;
+        copied.record(&g.copy)?;
+        g.stream.wait(&copied)?;
+        let _ = held[i].set(DevWeight::Quant { buf, fmt });
+        Ok(held[i].get().expect("just set"))
+    }
+
+    /// Whether any of the weights takes int8 inputs.
+    fn uses_q8(&self, g: &Inner) -> bool {
+        match self {
+            Self::Resident(keys) => keys.iter().any(|k| uses_q8([g.dev(k)])),
+            // Only formats with a quantized kernel are uploaded per call.
+            Self::Once { .. } => true,
+        }
+    }
+
+    /// Give the staging buffers back to the backend. The weights uploaded
+    /// for the call are freed (in the compute stream's order).
+    fn finish(self, g: &mut Inner) {
+        if let Self::Once { staging, .. } = self {
+            g.staging = staging.into_inner();
+        }
+    }
+}
+
 /// A copy of a [`KvCache`] in VRAM, owned by the cache itself so it lives and
 /// dies with it: for each layer, `cap` rows of K and of V (`kv_dim` floats
 /// each). The CPU cache stays authoritative; this holds the first
@@ -280,6 +391,9 @@ pub struct CudaGpu {
 struct Inner {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
+    /// Uploads of weights for one call (see [`CallWeights`]), so they
+    /// overlap with work on `stream`; synchronized with events.
+    copy: Arc<CudaStream>,
     _module: Arc<CudaModule>,
     matvec: CudaFunction,
     gate_up: CudaFunction,
@@ -597,6 +711,17 @@ impl CudaGpu {
         .unwrap_or(false)
     }
 
+    /// Keep `bytes` of the weight cache's budget free for weights uploaded
+    /// for one call ([`Self::project_q_once`], [`Self::ffn_q_once`]): if
+    /// they don't fit beside the cache, Windows pages VRAM out to system
+    /// memory, and a call that took 0.1 s took 1.5 s. Call it before the
+    /// cache fills; the largest request counts.
+    pub fn keep_free(&self, bytes: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.cache.shrink_budget(self.budget.saturating_sub(bytes));
+        }
+    }
+
     /// Bytes the weight cache can still take without evicting anything.
     pub fn cache_room(&self) -> usize {
         self.inner
@@ -692,7 +817,8 @@ impl CudaGpu {
                     }
                     None => {
                         let i = members[0];
-                        g.ffn_dev(&keys[i], &x_dev.slice(..), &mut y, *n_ff, n_embd, 1)?;
+                        let ws = keys[i].each_ref().map(|k| g.dev(k));
+                        g.ffn_dev(ws, &x_dev.slice(..), &mut y, *n_ff, n_embd, 1)?;
                     }
                 }
             }
@@ -711,6 +837,29 @@ impl CudaGpu {
     /// → compute on the CPU. All outputs come back in one copy: on Windows
     /// every round trip to the GPU costs far more than a small kernel.
     pub fn project_q(&self, ms: &[QMatrix], xs: &[f32], n_tok: usize) -> Option<Vec<Vec<f32>>> {
+        self.project_with(ms, xs, n_tok, false)
+    }
+
+    /// [`Self::project_q`] for matrices that are not kept in VRAM: they are
+    /// uploaded for this call only, and freed after it. Worth it for a batch
+    /// of many tokens, where the GPU saves more time than the copy takes.
+    pub fn project_q_once(
+        &self,
+        ms: &[QMatrix],
+        xs: &[f32],
+        n_tok: usize,
+    ) -> Option<Vec<Vec<f32>>> {
+        self.project_with(ms, xs, n_tok, true)
+    }
+
+    /// [`Self::project_q`], or [`Self::project_q_once`] if `once`.
+    fn project_with(
+        &self,
+        ms: &[QMatrix],
+        xs: &[f32],
+        n_tok: usize,
+        once: bool,
+    ) -> Option<Vec<Vec<f32>>> {
         let in_dim = ms.first()?.cols;
         if n_tok == 0
             || xs.len() < n_tok * in_dim
@@ -718,52 +867,68 @@ impl CudaGpu {
         {
             return None;
         }
-        let total_rows: usize = ms.iter().map(|m| m.rows).sum();
         self.run(|g| {
-            let mut keys = Vec::with_capacity(ms.len());
-            for m in ms {
-                let Some(k) = g.resident_q(m)? else {
-                    return Ok(None);
-                };
-                keys.push(k);
-            }
-            let mut outs: Vec<Vec<f32>> = ms
-                .iter()
-                .map(|m| Vec::with_capacity(n_tok * m.rows))
-                .collect();
-            for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
-                let nt = TOKEN_CHUNK.min(n_tok - t0);
-                let x_dev = g.stream.clone_htod(&xs[t0 * in_dim..(t0 + nt) * in_dim])?;
-                // SAFETY: every element is written by the launches below.
-                let mut y = unsafe { g.stream.alloc::<f32>(nt * total_rows) }?;
-                // The input quantized once for all the matrices.
-                let xq = match keys.iter().any(|k| uses_q8([g.dev(k)])) {
-                    true if in_dim.is_multiple_of(32) => {
-                        let xq = g.q8_input(nt * in_dim)?;
-                        g.quantize(&x_dev.slice(..), &xq, nt * in_dim)?;
-                        Some(xq)
-                    }
-                    _ => None,
-                };
-                let mut at = 0;
-                for (m, k) in ms.iter().zip(&keys) {
-                    let len = nt * m.rows;
-                    let mut part = y.slice_mut(at..at + len);
-                    let x = &x_dev.slice(..);
-                    g.launch_wq(g.dev(k), x, xq.as_ref(), &mut part, m.rows, in_dim, nt)?;
-                    at += len;
-                }
-                let host = g.stream.clone_dtoh(&y)?;
-                let mut at = 0;
-                for (out, m) in outs.iter_mut().zip(ms) {
-                    out.extend_from_slice(&host[at..at + nt * m.rows]);
-                    at += nt * m.rows;
-                }
-            }
-            Ok(Some(outs))
+            let Some(src) = CallWeights::new(g, ms, once)? else {
+                return Ok(None);
+            };
+            let result = g.project_dev(&src, ms, xs, n_tok);
+            src.finish(g);
+            result
         })
     }
+}
 
+impl Inner {
+    /// [`CudaGpu::project_with`] on device, its weights given by `src`.
+    fn project_dev(
+        &self,
+        src: &CallWeights,
+        ms: &[QMatrix],
+        xs: &[f32],
+        n_tok: usize,
+    ) -> Result<Option<Vec<Vec<f32>>>, DriverError> {
+        let g = self;
+        let in_dim = ms[0].cols;
+        let total_rows: usize = ms.iter().map(|m| m.rows).sum();
+        let mut outs: Vec<Vec<f32>> = ms
+            .iter()
+            .map(|m| Vec::with_capacity(n_tok * m.rows))
+            .collect();
+        for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
+            let nt = TOKEN_CHUNK.min(n_tok - t0);
+            let x_dev = g.stream.clone_htod(&xs[t0 * in_dim..(t0 + nt) * in_dim])?;
+            // SAFETY: every element is written by the launches below.
+            let mut y = unsafe { g.stream.alloc::<f32>(nt * total_rows) }?;
+            // The input quantized once for all the matrices.
+            let xq = match src.uses_q8(g) {
+                true if in_dim.is_multiple_of(32) => {
+                    let xq = g.q8_input(nt * in_dim)?;
+                    g.quantize(&x_dev.slice(..), &xq, nt * in_dim)?;
+                    Some(xq)
+                }
+                _ => None,
+            };
+            let mut at = 0;
+            for (i, m) in ms.iter().enumerate() {
+                let len = nt * m.rows;
+                let mut part = y.slice_mut(at..at + len);
+                let x = &x_dev.slice(..);
+                let w = src.get(g, i)?;
+                g.launch_wq(w, x, xq.as_ref(), &mut part, m.rows, in_dim, nt)?;
+                at += len;
+            }
+            let host = g.stream.clone_dtoh(&y)?;
+            let mut at = 0;
+            for (out, m) in outs.iter_mut().zip(ms) {
+                out.extend_from_slice(&host[at..at + nt * m.rows]);
+                at += nt * m.rows;
+            }
+        }
+        Ok(Some(outs))
+    }
+}
+
+impl CudaGpu {
     /// SwiGLU FFN on GGUF matrices: down × (silu(gate × x_t) ⊙ (up × x_t))
     /// for the `n_tok` token-major vectors in `xs`. The intermediate stays on
     /// the GPU. `None` → compute on the CPU.
@@ -775,31 +940,76 @@ impl CudaGpu {
         xs: &[f32],
         n_tok: usize,
     ) -> Option<Vec<f32>> {
+        self.ffn_with([gate, up, down], xs, n_tok, false)
+    }
+
+    /// [`Self::ffn_q`] for matrices that are not kept in VRAM, uploaded for
+    /// this call only (see [`Self::project_q_once`]).
+    pub fn ffn_q_once(
+        &self,
+        gate: &QMatrix,
+        up: &QMatrix,
+        down: &QMatrix,
+        xs: &[f32],
+        n_tok: usize,
+    ) -> Option<Vec<f32>> {
+        self.ffn_with([gate, up, down], xs, n_tok, true)
+    }
+
+    /// [`Self::ffn_q`], or [`Self::ffn_q_once`] if `once`.
+    fn ffn_with(
+        &self,
+        [gate, up, down]: [&QMatrix; 3],
+        xs: &[f32],
+        n_tok: usize,
+        once: bool,
+    ) -> Option<Vec<f32>> {
         let (n_ff, n_embd) = (gate.rows, gate.cols);
         if n_tok == 0 || xs.len() < n_tok * n_embd || !ffn_shapes_ok(gate, up, down) {
             return None;
         }
         self.run(|g| {
-            let Some(ks) = g.resident_ffn(gate, up, down)? else {
+            let ms = [*gate, *up, *down];
+            let Some(src) = CallWeights::new(g, &ms, once)? else {
                 return Ok(None);
             };
-            let mut y = Vec::with_capacity(n_tok * n_embd);
-            for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
-                let nt = TOKEN_CHUNK.min(n_tok - t0);
-                let x_dev = g.stream.clone_htod(&xs[t0 * n_embd..(t0 + nt) * n_embd])?;
-                // SAFETY: written in full by the FFN's down projection.
-                let mut out = unsafe { g.stream.alloc::<f32>(nt * n_embd) }?;
-                g.ffn_dev(
-                    &ks,
-                    &x_dev.slice(..),
-                    &mut out.slice_mut(..),
-                    n_ff,
-                    n_embd,
-                    nt,
-                )?;
-                y.extend(g.stream.clone_dtoh(&out)?);
-            }
-            Ok(Some(y))
+            let result = (|| {
+                let mut y = Vec::with_capacity(n_tok * n_embd);
+                for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
+                    let nt = TOKEN_CHUNK.min(n_tok - t0);
+                    let x_dev = g.stream.clone_htod(&xs[t0 * n_embd..(t0 + nt) * n_embd])?;
+                    // SAFETY: written in full by the FFN's down projection.
+                    let mut out = unsafe { g.stream.alloc::<f32>(nt * n_embd) }?;
+                    let x = &x_dev.slice(..);
+                    let out_v = &mut out.slice_mut(..);
+                    if let CallWeights::Resident(_) = &src {
+                        let ws = [src.get(g, 0)?, src.get(g, 1)?, src.get(g, 2)?];
+                        g.ffn_dev(ws, x, out_v, n_ff, n_embd, nt)?;
+                    } else {
+                        // Every weight is quantized: the input is too, once
+                        // for gate and up, and each weight is uploaded just
+                        // before its first use (see `CallWeights`).
+                        let scratch = g.q8_input(nt * n_embd.max(n_ff).next_multiple_of(32))?;
+                        let xq = match n_embd.is_multiple_of(32) {
+                            true => {
+                                g.quantize(x, &scratch, nt * n_embd)?;
+                                Some(&scratch)
+                            }
+                            false => None,
+                        };
+                        // SAFETY: both are written in full by gate and up.
+                        let mut gy = unsafe { g.stream.alloc::<f32>(nt * n_ff) }?;
+                        let mut uy = unsafe { g.stream.alloc::<f32>(nt * n_ff) }?;
+                        let ws = |i| src.get(g, i);
+                        let bufs = (&mut gy, &mut uy);
+                        g.ffn_dev_in(&ws, x, xq, Some(&scratch), bufs, out_v, (n_ff, n_embd, nt))?;
+                    }
+                    y.extend(g.stream.clone_dtoh(&out)?);
+                }
+                Ok(Some(y))
+            })();
+            src.finish(g);
+            result
         })
     }
 
@@ -868,7 +1078,7 @@ impl CudaGpu {
                     g.launch_rms_norm_for(x, &norm, xs_mut, &scratch, ffn_in, n_embd, nt, eps)?;
                 let out = &mut tmp.slice_mut(..);
                 g.ffn_dev_q(
-                    &ks,
+                    ks.each_ref().map(|k| g.dev(k)),
                     &xs.slice(..),
                     fq,
                     Some(&scratch),
@@ -1442,16 +1652,15 @@ impl Inner {
     /// out = down × (silu(gate × x) ⊙ (up × x)) for `nt` tokens, on device.
     fn ffn_dev(
         &self,
-        keys: &[WeightKey; 3],
+        ws: [&DevWeight; 3],
         x: &CudaView<f32>,
         out: &mut CudaViewMut<f32>,
         n_ff: usize,
         n_embd: usize,
         nt: usize,
     ) -> Result<(), DriverError> {
-        let ws = keys.each_ref().map(|k| self.dev(k));
         if !uses_q8(ws) {
-            return self.ffn_dev_q(keys, x, None, None, out, n_ff, n_embd, nt);
+            return self.ffn_dev_q(ws, x, None, None, out, n_ff, n_embd, nt);
         }
         // x quantized once for gate and up; SwiGLU's output for down.
         let scratch = self.q8_input(nt * n_embd.max(n_ff).next_multiple_of(32))?;
@@ -1462,7 +1671,7 @@ impl Inner {
             }
             false => None,
         };
-        self.ffn_dev_q(keys, x, xq, Some(&scratch), out, n_ff, n_embd, nt)
+        self.ffn_dev_q(ws, x, xq, Some(&scratch), out, n_ff, n_embd, nt)
     }
 
     /// [`Self::ffn_dev`], with x already quantized in `xq` if given, and
@@ -1471,7 +1680,7 @@ impl Inner {
     #[allow(clippy::too_many_arguments)]
     fn ffn_dev_q(
         &self,
-        keys: &[WeightKey; 3],
+        ws: [&DevWeight; 3],
         x: &CudaView<f32>,
         xq: Option<&Q8Input>,
         scratch: Option<&Q8Input>,
@@ -1484,15 +1693,23 @@ impl Inner {
         let mut gy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
         let mut uy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
         let shape = (n_ff, n_embd, nt);
-        self.ffn_dev_in(keys, x, xq, scratch, (&mut gy, &mut uy), out, shape)
+        self.ffn_dev_in(
+            &|i| Ok(ws[i]),
+            x,
+            xq,
+            scratch,
+            (&mut gy, &mut uy),
+            out,
+            shape,
+        )
     }
 
     /// [`Self::ffn_dev_q`] in the buffers `gy` and `uy` (room for `nt *
     /// n_ff` each), so it allocates nothing.
     #[allow(clippy::too_many_arguments)]
-    fn ffn_dev_in(
-        &self,
-        [kg, ku, kd]: &[WeightKey; 3],
+    fn ffn_dev_in<'w>(
+        &'w self,
+        ws: &dyn Fn(usize) -> Result<&'w DevWeight, DriverError>,
         x: &CudaView<f32>,
         xq: Option<&Q8Input>,
         scratch: Option<&Q8Input>,
@@ -1500,9 +1717,11 @@ impl Inner {
         out: &mut CudaViewMut<f32>,
         (n_ff, n_embd, nt): (usize, usize, usize),
     ) -> Result<(), DriverError> {
-        let (wg, wu, wd) = (self.dev(kg), self.dev(ku), self.dev(kd));
-        self.launch_wq(wg, x, xq, &mut gy.slice_mut(..), n_ff, n_embd, nt)?;
-        self.launch_wq(wu, x, xq, &mut uy.slice_mut(..), n_ff, n_embd, nt)?;
+        // Each weight is asked for just before its first use: one uploaded
+        // for the call then copies while the GPU works on the one before.
+        self.launch_wq(ws(0)?, x, xq, &mut gy.slice_mut(..), n_ff, n_embd, nt)?;
+        self.launch_wq(ws(1)?, x, xq, &mut uy.slice_mut(..), n_ff, n_embd, nt)?;
+        let wd = ws(2)?;
         // The projections above are queued before SwiGLU overwrites scratch.
         let gq = scratch.filter(|_| uses_q8([wd]) && n_ff.is_multiple_of(32));
         match gq {
@@ -2050,8 +2269,9 @@ impl Inner {
                 nt,
                 eps,
             )?;
+            let ffn = k.ffn.each_ref().map(|k| self.dev(k));
             self.ffn_dev_in(
-                &k.ffn,
+                &|i| Ok(ffn[i]),
                 &xn.slice(..),
                 fq,
                 Some(&*scratch),
@@ -2251,6 +2471,18 @@ fn upload_staged(
 ) -> Result<CudaSlice<u16>, UploadError> {
     // SAFETY: every element is written by the copies below before use.
     let mut dst = unsafe { stream.alloc::<u16>(n) }.map_err(UploadError::Driver)?;
+    upload_staged_into(stream, st, &mut dst, fill)?;
+    Ok(dst)
+}
+
+/// [`upload_staged`] into `dst`, already allocated (and usable by `stream`).
+fn upload_staged_into(
+    stream: &Arc<CudaStream>,
+    st: &mut Staging,
+    dst: &mut CudaSlice<u16>,
+    fill: impl Fn(usize, &mut [u16]) -> bool,
+) -> Result<(), UploadError> {
+    let n = dst.len();
     for (i, at) in (0..n).step_by(STAGING_ELEMS).enumerate() {
         let len = STAGING_ELEMS.min(n - at);
         let slot = i % 2;
@@ -2263,14 +2495,24 @@ fn upload_staged(
             stream.synchronize().map_err(UploadError::Driver)?;
             return Err(UploadError::NotFp16);
         }
-        stream
-            .memcpy_htod(&*buf, &mut dst.slice_mut(at..at + len))
-            .map_err(UploadError::Driver)?;
+        // Queued without waiting: cudarc's `memcpy_htod` takes a plain slice
+        // as pageable memory and waits for the copy, so filling the other
+        // buffer would never overlap with it.
+        {
+            let mut part = dst.slice_mut(at..at + len);
+            let (ptr, _guard) = cudarc::driver::DevicePtrMut::device_ptr_mut(&mut part, stream);
+            // SAFETY: `buf` is pinned and holds `len` values, `part` has room
+            // for them; `buf` is not written again until `copied[slot]`
+            // (recorded below) says the copy is done, and the staging
+            // buffers live as long as the backend.
+            unsafe { cudarc::driver::result::memcpy_htod_async(ptr, &*buf, stream.cu_stream()) }
+                .map_err(UploadError::Driver)?;
+        }
         st.copied[slot]
             .record(stream)
             .map_err(UploadError::Driver)?;
     }
-    Ok(dst)
+    Ok(())
 }
 
 /// `dst[i]` = little-endian u16 from bytes `2i, 2i + 1` of `src`, in parallel.
@@ -2560,11 +2802,14 @@ fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> 
     // All of this GPU's work goes to this one stream, in order, so cudarc's cross-stream
     // event tracking would only add an event pair to every allocation. A
     // created stream (unlike the legacy default one) can be captured into a
-    // CUDA graph, as the Gemma 4 decode does.
-    // SAFETY: no other stream of this context object is ever used, and no
-    // buffer is shared between GPUs.
+    // CUDA graph, as the Gemma 4 decode does. The one exception, uploads
+    // for a single call on `copy`, waits for and is waited for with
+    // explicit events (`CallWeights::get`).
+    // SAFETY: buffers are shared between the two streams only through those
+    // events, and none between GPUs.
     unsafe { ctx.disable_event_tracking() };
     let stream = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
+    let copy = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
     let staging = Staging::new(&ctx)
         .map_err(|e| warn!("pinned staging buffers unavailable, uploads will be slower: {e}"))
         .ok();
@@ -2578,6 +2823,7 @@ fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> 
         inner: Mutex::new(Inner {
             ctx,
             stream,
+            copy,
             _module: module,
             matvec,
             gate_up,
@@ -3143,6 +3389,39 @@ mod tests {
             let want = qmatmul_cpu(m, &q8_round(&xs), 3);
             assert_close_scaled(y, &want, &format!("{:?}", m.dtype));
         }
+    }
+
+    /// Weights uploaded for one call give exactly the results of resident
+    /// ones (the same kernels), over more tokens than one chunk, and leave
+    /// nothing in the weight cache. The matrices are larger than a staging
+    /// buffer, so their copies take several pieces.
+    #[test]
+    fn test_cuda_once_matches_resident() {
+        let Some(g) = gpu() else { return };
+        let (e, ff) = (2048, 36864);
+        let gd = random_quant_matrix(GgmlType::Q4K, ff, e, 11);
+        let ud = random_quant_matrix(GgmlType::Q6K, ff, e, 12);
+        let dd = random_quant_matrix(GgmlType::Q4K, e, ff, 13);
+        let m = |data, dtype, rows, cols| QMatrix {
+            data,
+            dtype,
+            rows,
+            cols,
+        };
+        let gate = m(&gd, GgmlType::Q4K, ff, e);
+        let up = m(&ud, GgmlType::Q6K, ff, e);
+        let down = m(&dd, GgmlType::Q4K, e, ff);
+        let n = TOKEN_CHUNK + 40;
+        let xs = data(n * e, 5);
+        let used = g.inner.lock().unwrap().cache.used_bytes();
+        let once = g.ffn_q_once(&gate, &up, &down, &xs, n).expect("ran on GPU");
+        let p_once = g.project_q_once(&[gate, up], &xs, n).expect("ran on GPU");
+        assert_eq!(g.inner.lock().unwrap().cache.used_bytes(), used);
+        let resident = g.ffn_q(&gate, &up, &down, &xs, n).expect("ran on GPU");
+        let p_resident = g.project_q(&[gate, up], &xs, n).expect("ran on GPU");
+        assert_eq!(once, resident);
+        assert_eq!(p_once, p_resident);
+        g.evict(&[gate, up, down]);
     }
 
     /// Q4_0, Q5_0 and Q8_0 rows that end in a partial superblock (GLM-4's

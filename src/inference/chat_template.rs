@@ -8,6 +8,7 @@
 //! - Gemma (Google Gemma Instruct)
 //! - Phi-3 (<|user|> format)
 //! - GLM-4 ([gMASK]<sop><|user|> format)
+//! - Muse Glimmer (<|start|>role<|message|> format)
 //! - Zephyr (same as ChatML with system handled separately)
 //! - Raw (no template, just concatenate content)
 
@@ -40,6 +41,9 @@ pub enum ChatTemplateFormat {
     DeepSeek2,
     /// DeepSeek-V2.5 and later: `<｜User｜>content<｜Assistant｜>`
     DeepSeek3,
+    /// Muse Glimmer: `<|start|>role<|message|>content<|eot|>`, always with a
+    /// system turn; replies are addressed (`<|start|>assistant to=user`)
+    MuseGlimmer,
     /// No template — just concatenate message content
     Raw,
 }
@@ -48,7 +52,9 @@ impl ChatTemplateFormat {
     /// Try to detect template format from GGUF metadata chat_template string
     pub fn from_gguf_template(template: &str) -> Self {
         let t = template.to_lowercase();
-        if t.contains("<|im_start|>") {
+        if t.contains("<|start|>system<|message|>") {
+            ChatTemplateFormat::MuseGlimmer
+        } else if t.contains("<|im_start|>") {
             ChatTemplateFormat::ChatML
         } else if t.contains("<|start_header_id|>") {
             ChatTemplateFormat::Llama3
@@ -104,6 +110,7 @@ impl ChatTemplateFormat {
             ChatTemplateFormat::DeepSeek2 | ChatTemplateFormat::DeepSeek3 => {
                 vec!["<｜end▁of▁sentence｜>".to_string()]
             }
+            ChatTemplateFormat::MuseGlimmer => vec!["<|eot|>".to_string()],
             ChatTemplateFormat::Raw => vec![],
         }
     }
@@ -123,6 +130,7 @@ pub fn format_chat(messages: &[ChatMessage], format: ChatTemplateFormat) -> Stri
         ChatTemplateFormat::Glm47 => format_glm47(messages),
         ChatTemplateFormat::DeepSeek2 => format_deepseek2(messages),
         ChatTemplateFormat::DeepSeek3 => format_deepseek3(messages),
+        ChatTemplateFormat::MuseGlimmer => format_muse_glimmer(messages),
         ChatTemplateFormat::Raw => format_raw(messages),
     }
 }
@@ -324,6 +332,118 @@ fn format_deepseek3(messages: &[ChatMessage]) -> String {
     }
     prompt.push_str("<｜Assistant｜>");
     prompt
+}
+
+/// Muse Glimmer's template without tools, at its default reasoning
+/// strength: the system turn (see [`muse_glimmer_system`]) with the first
+/// system message in it, then the turns, then `<|start|>assistant`. Earlier
+/// replies keep only their answer (see [`muse_glimmer_answer`]).
+fn format_muse_glimmer(messages: &[ChatMessage]) -> String {
+    let (instructions, rest) = match messages.first() {
+        Some(m) if m.role == Role::System => (Some(m.content.as_str()), &messages[1..]),
+        _ => (None, messages),
+    };
+    let mut prompt = muse_glimmer_turn("system", &muse_glimmer_system(instructions));
+    for msg in rest {
+        let role = match msg.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        };
+        prompt.push_str(&muse_glimmer_turn(role, &msg.content));
+    }
+    prompt.push_str("<|start|>assistant");
+    prompt
+}
+
+/// One Muse Glimmer turn; an assistant's is its answer, addressed to the
+/// user.
+pub fn muse_glimmer_turn(role: &str, text: &str) -> String {
+    match role {
+        "assistant" => format!(
+            "<|start|>assistant to=user<|message|>{}<|eot|>",
+            muse_glimmer_answer(text)
+        ),
+        _ => format!("<|start|>{role}<|message|>{text}<|eot|>"),
+    }
+}
+
+/// The reasoning strength the template uses by default (`xhigh`).
+const MUSE_GLIMMER_REASONING: u32 = 512;
+/// The knowledge cutoff the template states by default.
+const MUSE_GLIMMER_CUTOFF: &str = "2026-02-28";
+
+/// The text of Muse Glimmer's system turn, as its template writes it
+/// without tools: who the model is, its knowledge cutoff, today's date,
+/// the caller's `instructions`, the reasoning strength (unless the
+/// instructions set one) and the recipients its messages may have.
+pub fn muse_glimmer_system(instructions: Option<&str>) -> String {
+    let mut parts = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs"
+            .to_string(),
+        format!("Knowledge cutoff: {MUSE_GLIMMER_CUTOFF}."),
+        format!("Current date: {}.", today()),
+    ];
+    let instructions = instructions.map(|i| {
+        i.replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH")
+    });
+    let sets_strength = instructions
+        .as_deref()
+        .is_some_and(|i| i.to_lowercase().contains("reasoning strength:"));
+    parts.extend(instructions.filter(|i| !i.is_empty()));
+    if !sets_strength {
+        parts.push(format!("Reasoning strength: {MUSE_GLIMMER_REASONING}."));
+    }
+    parts.push(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+         - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\
+         \n# Valid recipients: \"self\", \"commentary\", \"user\"."
+            .to_string(),
+    );
+    parts.join("\n\n")
+}
+
+/// The answer in a Muse Glimmer reply: the last message addressed to the
+/// user, without its header and end token; the whole reply if it has none.
+pub fn muse_glimmer_answer(reply: &str) -> &str {
+    const TO_USER: &str = "to=user<|message|>";
+    let answer = match reply.rfind(TO_USER) {
+        Some(at) => &reply[at + TO_USER.len()..],
+        None => reply,
+    };
+    answer
+        .trim_end_matches("<|eot|>")
+        .trim_end_matches("<|eom|>")
+        .trim()
+}
+
+/// Today's date (UTC) as `YYYY-MM-DD`.
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The calendar date `days` after 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
 }
 
 fn format_raw(messages: &[ChatMessage]) -> String {
@@ -548,5 +668,53 @@ mod tests {
         assert!(result.contains("[INST] Hi [/INST]"));
         assert!(result.contains(" Hello!</s>"));
         assert!(result.contains("[INST] Bye [/INST]"));
+    }
+
+    /// Muse Glimmer: the system turn always comes first, with the first
+    /// system message inside it, and earlier replies keep only their answer.
+    #[test]
+    fn test_muse_glimmer_format() {
+        let m = |role, text: &str| ChatMessage {
+            role,
+            content: text.to_string(),
+        };
+        let reply = " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Hi!";
+        let p = format_chat(
+            &[
+                m(Role::System, "Be brief. Reasoning effort: 8"),
+                m(Role::User, "Hello"),
+                m(Role::Assistant, reply),
+                m(Role::User, "Bye"),
+            ],
+            ChatTemplateFormat::MuseGlimmer,
+        );
+        let system = muse_glimmer_system(Some("Be brief. Reasoning effort: 8"));
+        assert!(system.starts_with("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: "));
+        assert!(
+            system.contains("\n\nBe brief. Reasoning strength: 8\n\nUse the appropriate recipient")
+        );
+        assert!(!system.contains("Reasoning strength: 512."));
+        assert!(system.ends_with("# Valid recipients: \"self\", \"commentary\", \"user\"."));
+        assert!(muse_glimmer_system(None).contains("\n\nReasoning strength: 512.\n\n"));
+        assert_eq!(
+            p,
+            format!(
+                "<|start|>system<|message|>{system}<|eot|><|start|>user<|message|>Hello<|eot|>\
+                 <|start|>assistant to=user<|message|>Hi!<|eot|><|start|>user<|message|>Bye<|eot|>\
+                 <|start|>assistant"
+            )
+        );
+        assert_eq!(muse_glimmer_answer("plain"), "plain");
+        assert_eq!(
+            ChatTemplateFormat::from_gguf_template("{{- '<|start|>system<|message|>' -}}"),
+            ChatTemplateFormat::MuseGlimmer
+        );
+    }
+
+    #[test]
+    fn test_civil_from_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_807), (2026, 12, 20));
     }
 }

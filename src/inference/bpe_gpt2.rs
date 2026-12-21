@@ -62,12 +62,15 @@ enum PreTokenizer {
     },
     /// DeepSeek-V2 (llama.cpp `deepseek-llm`).
     DeepSeekLlm,
+    /// GPT-4o's rule (llama.cpp `inkling2`, Muse Glimmer), with a word that
+    /// is a token taken whole.
+    O200k,
 }
 
 impl ByteBpeTokenizer {
     /// Build from GGUF tokenizer metadata. Byte-level BPE with the `qwen2`,
-    /// `qwen35`, `glm4`, `chatglm-bpe` and `deepseek-llm` pre-tokenizers, and
-    /// Gemma 4's BPE, are implemented.
+    /// `qwen35`, `glm4`, `chatglm-bpe`, `deepseek-llm` and `inkling2`
+    /// pre-tokenizers, and Gemma 4's BPE, are implemented.
     pub fn from_metadata(meta: &HashMap<String, MetadataValue>) -> Result<Self> {
         let model = meta.get("tokenizer.ggml.model").and_then(|v| v.as_string());
         let pre = match model {
@@ -82,8 +85,9 @@ impl ByteBpeTokenizer {
                     "chatglm-bpe" => PreTokenizer::Glm4 { whole_words: false },
                     "glm4" | "glm5" => PreTokenizer::Glm4 { whole_words: true },
                     "deepseek-llm" => PreTokenizer::DeepSeekLlm,
+                    "inkling2" => PreTokenizer::O200k,
                     _ => bail!(
-                        "pre-tokenizer '{pre}' is not supported (qwen2, qwen35, glm4, chatglm-bpe and deepseek-llm are)"
+                        "pre-tokenizer '{pre}' is not supported (qwen2, qwen35, glm4, chatglm-bpe, deepseek-llm and inkling2 are)"
                     ),
                 }
             }
@@ -251,6 +255,14 @@ impl ByteBpeTokenizer {
                 PreTokenizer::Glm4 { whole_words } => {
                     for p in split_glm4(plain) {
                         match self.whole_word(p).filter(|_| whole_words) {
+                            Some(id) => ids.push(id),
+                            None => self.bpe(p.as_bytes(), &mut ids),
+                        }
+                    }
+                }
+                PreTokenizer::O200k => {
+                    for p in split_o200k(plain) {
+                        match self.whole_word(p) {
                             Some(id) => ids.push(id),
                             None => self.bpe(p.as_bytes(), &mut ids),
                         }
@@ -550,6 +562,121 @@ pub fn split_deepseek_llm(text: &str) -> Vec<&str> {
             let piece = &text[bytes[start]..bytes[end]];
             start = end;
             piece
+        })
+        .collect()
+}
+
+/// GPT-4o pre-tokenizer (llama.cpp `gpt-4o`, `llama4` and `inkling2`):
+/// `[^\r\n\p{L}\p{N}]?[U]*[L]+C?|[^\r\n\p{L}\p{N}]?[U]+[L]*C?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// with `U` = `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`, `L` =
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]` and `C` = `(?i:'s|'t|'re|'ve|'m|'ll|'d)`:
+/// words split where lowercase turns to uppercase, contractions kept on.
+/// Letters without case count in both `U` and `L`, as do combining marks;
+/// titlecase letters count as both too (the standard library has no
+/// general categories), which only matters for a handful of digraphs.
+pub fn split_o200k(text: &str) -> Vec<&str> {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let n = cs.len();
+    let get = |i: usize| cs.get(i).map(|&(_, c)| c);
+    let mark = |c: char| is_combining_mark(c);
+    let letter = |c: char| c.is_alphabetic() && !c.is_numeric() && !mark(c);
+    let number = |c: char| c.is_numeric();
+    let upper = |c: Option<char>| c.is_some_and(|c| mark(c) || (letter(c) && !c.is_lowercase()));
+    let lower = |c: Option<char>| c.is_some_and(|c| mark(c) || (letter(c) && !c.is_uppercase()));
+    // [^\r\n\p{L}\p{N}]
+    let prefix =
+        |c: Option<char>| c.is_some_and(|c| !(c == '\r' || c == '\n' || letter(c) || number(c)));
+    let space = |c: Option<char>| c.is_some_and(char::is_whitespace);
+    let other = |c: Option<char>| c.is_some_and(|c| !(c.is_whitespace() || letter(c) || number(c)));
+    let run = |from: usize, p: &dyn Fn(Option<char>) -> bool| {
+        let mut i = from;
+        while p(get(i)) {
+            i += 1;
+        }
+        i
+    };
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d) at `i`: its end, or `i`.
+    let contraction = |i: usize| -> usize {
+        let lc = |j: usize| get(j).map(|c| c.to_lowercase().next().unwrap_or(c));
+        if get(i) != Some('\'') {
+            return i;
+        }
+        match (lc(i + 1), lc(i + 2)) {
+            (Some('s' | 't' | 'm' | 'd'), _) => i + 2,
+            (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => i + 3,
+            _ => i,
+        }
+    };
+    // [U]*[L]+ from `i`, with the backtracking a regex does: its end.
+    let upper_then_lower = |i: usize| -> Option<usize> {
+        let j = run(i, &upper);
+        (i..=j).rev().find_map(|k| {
+            let end = run(k, &lower);
+            (end > k).then_some(end)
+        })
+    };
+    // [U]+[L]* from `i`.
+    let upper_run = |i: usize| -> Option<usize> {
+        let j = run(i, &upper);
+        (j > i).then(|| run(j, &lower))
+    };
+    let word = |pos: usize| -> Option<usize> {
+        let starts = [prefix(get(pos)).then_some(pos + 1), Some(pos)];
+        for rule in [
+            &upper_then_lower as &dyn Fn(usize) -> Option<usize>,
+            &upper_run,
+        ] {
+            for i in starts.into_iter().flatten() {
+                if let Some(end) = rule(i) {
+                    return Some(contraction(end));
+                }
+            }
+        }
+        None
+    };
+
+    let mut ends = Vec::new();
+    let mut pos = 0;
+    while pos < n {
+        let c = get(pos);
+        pos = if let Some(end) = word(pos) {
+            end
+        } else if c.is_some_and(number) {
+            // \p{N}{1,3}
+            let mut i = pos + 1;
+            while i - pos < 3 && get(i).is_some_and(number) {
+                i += 1;
+            }
+            i
+        } else if other(if c == Some(' ') { get(pos + 1) } else { c }) {
+            // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
+            let i = run(pos + usize::from(c == Some(' ')), &other);
+            run(i, &|c| matches!(c, Some('\r' | '\n' | '/')))
+        } else {
+            let end = run(pos, &space);
+            let last_newline = (pos..end)
+                .rev()
+                .find(|&i| matches!(get(i), Some('\r' | '\n')));
+            match last_newline {
+                // \s*[\r\n]+
+                Some(i) => i + 1,
+                // \s+(?!\S): leave the last space to prefix the next word
+                None if end - pos > 1 && end < n => end - 1,
+                // \s+
+                None if end > pos => end,
+                None => pos + 1,
+            }
+        };
+        ends.push(pos);
+    }
+
+    let byte_at = |i: usize| cs.get(i).map_or(text.len(), |&(b, _)| b);
+    let mut start = 0;
+    ends.into_iter()
+        .map(|e| {
+            let s = &text[byte_at(start)..byte_at(e)];
+            start = e;
+            s
         })
         .collect()
 }
@@ -858,6 +985,30 @@ mod tests {
         assert_eq!(split_qwen2("12345"), ["1", "2", "3", "4", "5"]);
     }
 
+    /// GPT-4o's rule: words split where lowercase turns to uppercase, with
+    /// their contractions, numbers in threes, punctuation that takes a
+    /// following slash or newline, and the usual whitespace rules.
+    #[test]
+    fn test_split_o200k() {
+        assert_eq!(split_o200k("Hello world"), ["Hello", " world"]);
+        assert_eq!(
+            split_o200k("HelloWorld HTTPServer ÉCOLE"),
+            ["Hello", "World", " HTTPServer", " ÉCOLE"]
+        );
+        assert_eq!(
+            split_o200k("I'm sure they'LL go"),
+            ["I'm", " sure", " they'LL", " go"]
+        );
+        assert_eq!(split_o200k("12345 x"), ["123", "45", " x"]);
+        assert_eq!(split_o200k("x  = 1"), ["x", " ", " =", " ", "1"]);
+        assert_eq!(split_o200k("a\n\n  b"), ["a", "\n\n", " ", " b"]);
+        assert_eq!(split_o200k("path/to;\n//x"), ["path", "/to", ";\n//", "x"]);
+        assert_eq!(split_o200k("日本語のテキスト"), ["日本語のテキスト"]);
+        assert_eq!(split_o200k("naïve café"), ["naïve", " café"]);
+        assert_eq!(split_o200k("<|x|>"), ["<|", "x", "|>"]);
+        assert_eq!(split_o200k(""), [] as [&str; 0]);
+    }
+
     #[test]
     fn test_split_deepseek_llm() {
         assert_eq!(
@@ -1005,5 +1156,43 @@ mod real_vocab_tests {
             eprintln!("{} tokens: {:?}\n{:?}", ids.len(), ids, pieces);
             assert_eq!(tok.decode(&ids), text);
         }
+    }
+    /// Writes the token ids of samples, to compare with another tokenizer:
+    /// SSD_LLM_TOKENIZE_GGUF is the model, SSD_LLM_TOKENIZE_IN has one
+    /// sample per line (`\n`, `\r`, `\t` and `\\` escaped), and one line
+    /// of comma-separated ids per sample goes to SSD_LLM_TOKENIZE_OUT.
+    #[test]
+    #[ignore = "needs SSD_LLM_TOKENIZE_GGUF, _IN and _OUT"]
+    fn test_dump_token_ids() {
+        let var = |k: &str| std::env::var(format!("SSD_LLM_TOKENIZE_{k}")).ok();
+        let (Some(gguf), Some(input), Some(output)) = (var("GGUF"), var("IN"), var("OUT")) else {
+            eprintln!("SSD_LLM_TOKENIZE_GGUF, _IN and _OUT not set");
+            return;
+        };
+        let g = crate::model::gguf::GgufFile::open(std::path::Path::new(&gguf)).unwrap();
+        let tok = ByteBpeTokenizer::from_metadata(&g.metadata).unwrap();
+        let mut out = String::new();
+        for line in std::fs::read_to_string(input).unwrap().lines() {
+            let mut text = String::new();
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                text.push(match (c, c == '\\') {
+                    (_, true) => match chars.next() {
+                        Some('n') => '\n',
+                        Some('r') => '\r',
+                        Some('t') => '\t',
+                        Some(c) => c,
+                        None => '\\',
+                    },
+                    (c, false) => c,
+                });
+            }
+            let ids = tok.encode(&text);
+            assert_eq!(tok.decode(&ids), text);
+            let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+            out.push_str(&ids.join(","));
+            out.push('\n');
+        }
+        std::fs::write(output, out).unwrap();
     }
 }

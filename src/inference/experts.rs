@@ -432,9 +432,14 @@ pub(super) struct Dense<'a> {
 impl Dense<'_> {
     /// The output for `n` inputs `h` (n × n_embd).
     pub fn forward(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
+        let [gate, up, down] = [self.gate, self.up, self.down].map(QMat::gpu);
         if let Some(gpu) = gpu_for(self.gpu, &[self.gate, self.up, self.down]) {
-            let [gate, up, down] = [self.gate, self.up, self.down].map(QMat::gpu);
             if let Some(y) = gpu.ffn_q(&gate, &up, &down, h, n) {
+                return Ok(y);
+            }
+        } else if let Some(gpu) = crate::cuda::gpu_for_batch(&[gate, up, down], n) {
+            // A large batch: worth uploading the weights for (see `project`).
+            if let Some(y) = gpu.ffn_q_once(&gate, &up, &down, h, n) {
                 return Ok(y);
             }
         }

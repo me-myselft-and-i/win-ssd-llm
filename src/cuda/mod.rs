@@ -32,6 +32,9 @@
 //!   free VRAM − 1 GiB); the last number also applies to any GPUs after it
 //! - `SSD_LLM_GPU_LAYERS=N`   run at most the first N layers on the GPU (the
 //!   `--gpu-layers` option overrides it)
+//! - `SSD_LLM_GPU_BATCH=N`    batches of at least N tokens (default 32) run
+//!   the CPU layers' projections on the GPU too, uploading their weights for
+//!   the call; 0 turns this off
 
 pub mod cache;
 pub mod placement;
@@ -222,6 +225,52 @@ pub fn place(ms: &[QMatrix]) -> GpuSlot {
     CudaGpu::all().iter().find(|g| g.ensure_resident(ms))
 }
 
+/// The fewest tokens of a batch that run the projections of a layer kept on
+/// the CPU on the GPU anyway (see [`gpu_for_batch`]), unless
+/// `SSD_LLM_GPU_BATCH` says otherwise. llama.cpp uses the same number.
+const GPU_BATCH_MIN: usize = 32;
+
+/// The GPU to multiply `ms`, which are not kept in VRAM, with a batch of
+/// `n_tok` tokens on, uploading them for that call only. For a large batch
+/// the GPU saves far more time than the copy takes: a 274 MB layer of a
+/// 30B model takes the CPU over a second for 178 tokens. `None` (use the
+/// CPU) for small batches, matrices without a GPU kernel, or `--gpu-layers
+/// 0`.
+pub fn gpu_for_batch(ms: &[QMatrix], n_tok: usize) -> GpuSlot {
+    let on = gpu_batch_min().is_some_and(|min| n_tok >= min);
+    if !on || !ms.iter().all(|m| has_quant_kernel(m.dtype)) {
+        return None;
+    }
+    CudaGpu::all().first()
+}
+
+/// The fewest tokens of a batch for [`gpu_for_batch`]; `None` if it is off
+/// (`SSD_LLM_GPU_BATCH=0`, or `--gpu-layers 0`).
+pub fn gpu_batch_min() -> Option<usize> {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    let min = *MIN.get_or_init(|| {
+        std::env::var("SSD_LLM_GPU_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(GPU_BATCH_MIN)
+    });
+    Some(min).filter(|&m| m > 0 && gpu_layer_limit() != Some(0))
+}
+
+/// VRAM a large batch needs beside the weight cache to run the projections
+/// of a layer kept on the CPU (see [`gpu_for_batch`]), whose matrices are
+/// `ms`: its three largest matrices (the feed-forward, uploaded together),
+/// the activations of up to 256 tokens, and a margin for the desktop's own
+/// use of the GPU.
+pub fn batch_room(ms: &[QMatrix]) -> usize {
+    let mut sizes: Vec<usize> = ms.iter().map(|m| m.data.len()).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let rows = ms.iter().map(|m| m.rows.max(m.cols)).max().unwrap_or(0);
+    // gate and up outputs, their int8 copy, the input and the output.
+    let activations = 256 * 4 * 4 * rows;
+    sizes.iter().take(3).sum::<usize>() + activations + (128 << 20)
+}
+
 /// Matrices smaller than this many elements stay on the CPU.
 #[allow(dead_code)]
 pub const MIN_GPU_ELEMENTS: usize = 1 << 16;
@@ -326,6 +375,7 @@ mod stub {
         pub fn ensure_resident(&self, _: &[super::QMatrix]) -> bool {
             false
         }
+        pub fn keep_free(&self, _: usize) {}
         pub fn project_q(
             &self,
             _: &[super::QMatrix],
@@ -335,6 +385,24 @@ mod stub {
             None
         }
         pub fn ffn_q(
+            &self,
+            _: &super::QMatrix,
+            _: &super::QMatrix,
+            _: &super::QMatrix,
+            _: &[f32],
+            _: usize,
+        ) -> Option<Vec<f32>> {
+            None
+        }
+        pub fn project_q_once(
+            &self,
+            _: &[super::QMatrix],
+            _: &[f32],
+            _: usize,
+        ) -> Option<Vec<Vec<f32>>> {
+            None
+        }
+        pub fn ffn_q_once(
             &self,
             _: &super::QMatrix,
             _: &super::QMatrix,

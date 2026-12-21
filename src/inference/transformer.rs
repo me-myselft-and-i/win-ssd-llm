@@ -2813,9 +2813,12 @@ mod tests {
         let (got, want) = (layer(&quant), layer(&f32w));
         for (t, (g, w)) in got.iter().zip(&want).enumerate() {
             let scale = w.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            // Q4_K's direct dots take the input rounded to int8 in blocks of
+            // 32 (as the GPU's kernels and llama.cpp's do): the single
+            // tokens were within 0.09% of the scale.
             for (a, b) in g.iter().zip(w) {
                 assert!(
-                    (a - b).abs() <= 1e-4 * scale,
+                    (a - b).abs() <= 2e-3 * scale,
                     "token {t}: quantized {a} vs f32 {b}"
                 );
             }

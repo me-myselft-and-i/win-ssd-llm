@@ -11,17 +11,34 @@ use crate::metal::compute::dot_f32_lanes;
 use crate::model::gguf::GgmlType;
 
 /// An input vector plus what the kernels precompute from it once: the sum
-/// of each 32-value sub-block (Q4_K's per-sub-block minimums multiply it).
+/// of each 32-value sub-block (Q4_K's per-sub-block minimums multiply it),
+/// and the vector rounded to int8 in blocks of 32 with a scale each, as the
+/// GPU's kernels take it (Q4_K's integer dot products read it).
 pub struct Prepared<'a> {
     x: &'a [f32],
     sums32: Vec<f32>,
+    q8: Vec<i8>,
+    d8: Vec<f32>,
 }
 
 impl<'a> Prepared<'a> {
     pub fn new(x: &'a [f32]) -> Self {
+        let (mut q8, mut d8) = (Vec::new(), Vec::new());
+        if x.len().is_multiple_of(32) {
+            q8.reserve(x.len());
+            for c in x.as_chunks::<32>().0 {
+                let amax = c.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                q8.extend(c.iter().map(|v| (v * inv).round() as i8));
+                d8.push(d);
+            }
+        }
         Self {
             x,
             sums32: x.chunks(32).map(|c| c.iter().sum()).collect(),
+            q8,
+            d8,
         }
     }
 }
@@ -56,9 +73,10 @@ pub fn dot(dtype: GgmlType, row: &[u8], p: &Prepared) -> Option<f32> {
         match dtype {
             GgmlType::Q4K => {
                 assert!(row.len() >= blocks * 144);
-                // SAFETY: AVX2/FMA are present (`supports`), `row` holds
-                // `blocks` Q4_K blocks and x / sums32 cover them.
-                return Some(unsafe { avx2::q4k(&row[..blocks * 144], p.x, &p.sums32) });
+                // SAFETY: AVX2/FMA/F16C are present (`supports`), `row` holds
+                // `blocks` Q4_K blocks and q8 / d8 / sums32 cover them (x
+                // is a whole number of blocks, so of 32 values).
+                return Some(unsafe { avx2::q4k(&row[..blocks * 144], p) });
             }
             GgmlType::Q6K => {
                 assert!(row.len() >= blocks * 210);
@@ -112,6 +130,7 @@ fn has_avx2() -> bool {
         *AVX2.get_or_init(|| {
             std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
         })
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -125,7 +144,6 @@ fn f16_at(b: &[u8], off: usize) -> f32 {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::f16_at;
-    use crate::model::dequant::scale_min_k4;
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2,fma")]
@@ -200,41 +218,88 @@ mod avx2 {
     /// Q4_K block (144 B): d, dmin, 12 bytes of 6-bit scales/mins, 128 bytes
     /// of nibbles. Byte group g (32 bytes) holds sub-block 2g in its low
     /// nibbles and 2g+1 in its high nibbles; value = d·scale·q − dmin·min.
+    /// The nibbles are multiplied with the int8 input in integers
+    /// (`maddubs`); the eight sub-blocks' sums are then scaled together in
+    /// float (each by its scale and its input block's), and the minimums
+    /// take the float input's sums.
     ///
     /// # Safety
-    /// AVX2 and FMA must be available; `row` is whole Q4_K blocks and `x`,
-    /// `sums32` cover 256 and 8 values per block.
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn q4k(row: &[u8], x: &[f32], sums32: &[f32]) -> f32 {
-        let mut acc = _mm256_setzero_ps();
-        let mut mins = 0.0f32;
-        let low = _mm256_set1_epi32(0x0F);
+    /// AVX2, FMA and F16C must be available; `row` is whole Q4_K blocks, and
+    /// `p`'s q8 covers 256 values, d8 and sums32 8, per block.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn q4k(row: &[u8], p: &super::Prepared) -> f32 {
+        let (q8, d8, sums32) = (&p.q8, &p.d8, &p.sums32);
+        let blocks = row.len() / 144;
+        assert!(q8.len() >= blocks * 256 && d8.len() >= blocks * 8 && sums32.len() >= blocks * 8);
+        let (mut acc, mut mins) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let low = _mm256_set1_epi8(0x0F);
+        let ones = _mm256_set1_epi16(1);
         for (bi, b) in row.as_chunks::<144>().0.iter().enumerate() {
-            let (d, dmin) = (f16_at(b, 0), f16_at(b, 2));
-            let (sc, mn) = scale_min_k4(&b[4..16]);
-            let xb = &x[bi * 256..][..256];
-            for g in 0..4 {
-                let q = &b[16 + g * 32..][..32];
-                let (mut a_lo, mut a_hi) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-                for c in 0..4 {
-                    // SAFETY: q has 32 bytes, xb 256 values; offsets stay inside.
-                    unsafe {
-                        let v = bytes8(q.as_ptr().add(c * 8));
-                        let lo = _mm256_cvtepi32_ps(_mm256_and_si256(v, low));
-                        let hi = _mm256_cvtepi32_ps(_mm256_srli_epi32(v, 4));
-                        let x_lo = _mm256_loadu_ps(xb.as_ptr().add(64 * g + c * 8));
-                        let x_hi = _mm256_loadu_ps(xb.as_ptr().add(64 * g + 32 + c * 8));
-                        a_lo = _mm256_fmadd_ps(lo, x_lo, a_lo);
-                        a_hi = _mm256_fmadd_ps(hi, x_hi, a_hi);
-                    }
+            let at = bi * 8;
+            // SAFETY: b has 144 bytes, q8 256 values per block and d8 and
+            // sums32 8: the offsets stay inside.
+            unsafe {
+                // d and dmin, converted together.
+                let dd = _mm_cvtph_ps(_mm_cvtsi32_si128(i32::from_le_bytes([
+                    b[0], b[1], b[2], b[3],
+                ])));
+                let (d, dmin) = (_mm_cvtss_f32(dd), _mm_cvtss_f32(_mm_movehdup_ps(dd)));
+                let [sc, mn] = scales_mins(&b[4..16]);
+                // The eight sub-blocks' integer dot products, one vector each.
+                let mut v = [_mm256_setzero_si256(); 8];
+                for g in 0..4 {
+                    let q = _mm256_loadu_si256(b.as_ptr().add(16 + g * 32) as *const __m256i);
+                    let x = q8.as_ptr().add((at + 2 * g) * 32);
+                    let xl = _mm256_loadu_si256(x as *const __m256i);
+                    let xh = _mm256_loadu_si256(x.add(32) as *const __m256i);
+                    let ql = _mm256_and_si256(q, low);
+                    let qh = _mm256_and_si256(_mm256_srli_epi16(q, 4), low);
+                    v[2 * g] = _mm256_madd_epi16(_mm256_maddubs_epi16(ql, xl), ones);
+                    v[2 * g + 1] = _mm256_madd_epi16(_mm256_maddubs_epi16(qh, xh), ones);
                 }
-                acc = _mm256_fmadd_ps(_mm256_set1_ps(d * sc[2 * g] as f32), a_lo, acc);
-                acc = _mm256_fmadd_ps(_mm256_set1_ps(d * sc[2 * g + 1] as f32), a_hi, acc);
-                let s = &sums32[bi * 8 + 2 * g..];
-                mins += dmin * (mn[2 * g] as f32 * s[0] + mn[2 * g + 1] as f32 * s[1]);
+                // Lane j = sub-block j's sum.
+                let u0 =
+                    _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+                let u1 =
+                    _mm256_hadd_epi32(_mm256_hadd_epi32(v[4], v[5]), _mm256_hadd_epi32(v[6], v[7]));
+                let sums = _mm256_add_epi32(
+                    _mm256_permute2x128_si256(u0, u1, 0x20),
+                    _mm256_permute2x128_si256(u0, u1, 0x31),
+                );
+                let scale = _mm256_mul_ps(
+                    _mm256_mul_ps(bytes8_ps(sc), _mm256_loadu_ps(d8.as_ptr().add(at))),
+                    _mm256_set1_ps(d),
+                );
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), scale, acc);
+                let m = _mm256_mul_ps(bytes8_ps(mn), _mm256_set1_ps(dmin));
+                mins = _mm256_fmadd_ps(m, _mm256_loadu_ps(sums32.as_ptr().add(at)), mins);
             }
         }
-        hsum(acc) - mins
+        hsum(_mm256_sub_ps(acc, mins))
+    }
+
+    /// Q4_K's 6-bit scales and minimums of the 8 sub-blocks, unpacked from
+    /// their 12 bytes with whole-word operations (as llama.cpp does): the
+    /// same values as `scale_min_k4`.
+    #[inline(always)]
+    pub(super) fn scales_mins(s: &[u8]) -> [u64; 2] {
+        let w = |i: usize| u32::from_le_bytes([s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]]);
+        let (u0, u1, u2) = (w(0), w(1), w(2));
+        const M1: u32 = 0x3f3f_3f3f;
+        const M2: u32 = 0x0f0f_0f0f;
+        const M3: u32 = 0x0303_0303;
+        let sc_hi = (u2 & M2) | (((u0 >> 6) & M3) << 4);
+        let mn_hi = ((u2 >> 4) & M2) | (((u1 >> 6) & M3) << 4);
+        [
+            (u0 & M1) as u64 | (sc_hi as u64) << 32,
+            (u1 & M1) as u64 | (mn_hi as u64) << 32,
+        ]
+    }
+
+    /// The 8 bytes of `v` (little-endian) as 8 float lanes.
+    #[target_feature(enable = "avx2")]
+    fn bytes8_ps(v: u64) -> __m256 {
+        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(v as i64)))
     }
 
     /// Q6_K block (210 B): ql[128] low nibbles, qh[64] high 2-bit pairs, 16
@@ -415,7 +480,21 @@ mod tests {
                     .map(|(a, b)| a * b)
                     .sum();
                 let got = dot(dtype, row, &p).unwrap();
-                let tol = 1e-4 * want.abs().max(1.0);
+                // Q4_K takes the input rounded to int8 (blocks of 32): within
+                // half a step of each value's scale.
+                let tol = match dtype {
+                    GgmlType::Q4K => {
+                        let dq = dequantize(row, dtype, cols).unwrap();
+                        let err: f32 = dq
+                            .iter()
+                            .zip(&x)
+                            .enumerate()
+                            .map(|(i, (w, _))| w.abs() * p.d8[i / 32] * 0.5)
+                            .sum();
+                        err.max(1e-4 * want.abs().max(1.0))
+                    }
+                    _ => 1e-4 * want.abs().max(1.0),
+                };
                 assert!(
                     (got - want).abs() <= tol,
                     "{dtype:?} row {r}: {got} vs {want}"
@@ -424,6 +503,22 @@ mod tests {
             }
         }
         assert!(checked >= 12, "expected Q4_K, Q6_K, Q8_0 and Q5_0 fixtures");
+    }
+
+    /// The word-wise unpacking of Q4_K's scales agrees with the plain one.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_scales_mins_match() {
+        use crate::model::dequant::scale_min_k4;
+        for seed in 0..200u32 {
+            let s: Vec<u8> = (0..12)
+                .map(|i| (seed.wrapping_mul(2654435761) >> (i % 24)) as u8 ^ (i as u8 * 37))
+                .collect();
+            let (sc, mn) = scale_min_k4(&s);
+            let [a, b] = avx2::scales_mins(&s);
+            assert_eq!(a.to_le_bytes(), sc, "scales of {s:?}");
+            assert_eq!(b.to_le_bytes(), mn, "mins of {s:?}");
+        }
     }
 
     #[test]
