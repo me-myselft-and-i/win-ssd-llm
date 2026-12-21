@@ -24,8 +24,8 @@ use crate::cuda::GpuSlot;
 use crate::inference::experts::{plan_hot_experts, Dense, Ffn, Moe, MoeSizes, Routing};
 use crate::inference::qmatmul::QMat;
 use crate::inference::qwen3next::{
-    gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax, LayerState, State,
-    PREFILL_CHUNK,
+    attention_gpu, gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax,
+    LayerState, State, PREFILL_CHUNK,
 };
 use crate::inference::weights::Weights;
 use crate::metal::compute::dot_f32_lanes as dot;
@@ -515,26 +515,32 @@ impl<'a> Glm4<'a> {
         // Causal attention for every (token, head) pair in parallel.
         let group = c.n_head / c.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut out = vec![0.0; n * q_dim];
-        let work = n * c.n_head * (pos + n) * hd * 2;
-        par_rows_by(&mut out, hd, work, |first, o| {
-            let mut scores = Vec::new();
-            for (i, o) in o.chunks_exact_mut(hd).enumerate() {
-                let (t, head) = ((first + i) / c.n_head, (first + i) % c.n_head);
-                let kv = (head / group) * hd;
-                let q = &q[t * q_dim + head * hd..][..hd];
-                let p = pos + t;
-                scores.clear();
-                scores.extend((0..=p).map(|s| dot(q, &k_cache[s * kv_dim + kv..][..hd]) * scale));
-                softmax(&mut scores);
-                o.fill(0.0);
-                for (s, &w) in scores.iter().enumerate() {
-                    for (o, &v) in o.iter_mut().zip(&v_cache[s * kv_dim + kv..][..hd]) {
-                        *o += w * v;
+        let shape = (c.n_head, c.n_head_kv, hd);
+        let gpu_out = attention_gpu(&q, k_cache, v_cache, n, pos, shape, None, scale);
+        let on_gpu = gpu_out.is_some();
+        let mut out = gpu_out.unwrap_or_else(|| vec![0.0; n * q_dim]);
+        if !on_gpu {
+            let work = n * c.n_head * (pos + n) * hd * 2;
+            par_rows_by(&mut out, hd, work, |first, o| {
+                let mut scores = Vec::new();
+                for (i, o) in o.chunks_exact_mut(hd).enumerate() {
+                    let (t, head) = ((first + i) / c.n_head, (first + i) % c.n_head);
+                    let kv = (head / group) * hd;
+                    let q = &q[t * q_dim + head * hd..][..hd];
+                    let p = pos + t;
+                    scores.clear();
+                    scores
+                        .extend((0..=p).map(|s| dot(q, &k_cache[s * kv_dim + kv..][..hd]) * scale));
+                    softmax(&mut scores);
+                    o.fill(0.0);
+                    for (s, &w) in scores.iter().enumerate() {
+                        for (o, &v) in o.iter_mut().zip(&v_cache[s * kv_dim + kv..][..hd]) {
+                            *o += w * v;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         Ok(project(l.gpu, &[l.wo], &out, n)?.remove(0))
     }
 
@@ -598,20 +604,29 @@ fn split_rows(m: QMat) -> (QMat, QMat) {
 
 /// RMS-normed copies of the rows of `x` (rows of `e`).
 pub(super) fn normed(x: &[f32], w: &[f32], e: usize, eps: f32) -> Vec<f32> {
-    let mut h = x.to_vec();
-    h.chunks_exact_mut(e).for_each(|h| rms_norm(h, w, eps));
+    let mut h = vec![0.0; x.len()];
+    crate::parallel::par_rows_by(&mut h, e, x.len() * 4, |first, hs| {
+        hs.copy_from_slice(&x[first * e..][..hs.len()]);
+        hs.chunks_exact_mut(e).for_each(|h| rms_norm(h, w, eps));
+    });
     h
 }
 
 /// Norm each row of `y` (when there is a norm) and add it to the residual
 /// `x`.
 pub(super) fn add_normed(x: &mut [f32], y: &mut [f32], w: Option<&[f32]>, e: usize, eps: f32) {
-    for (x, y) in x.chunks_exact_mut(e).zip(y.chunks_exact_mut(e)) {
-        if let Some(w) = w {
-            rms_norm(y, w, eps);
-        }
-        x.iter_mut().zip(y.iter()).for_each(|(x, y)| *x += y);
+    let work = y.len() * 4;
+    if let Some(w) = w {
+        crate::parallel::par_rows_by(y, e, work, |_, ys| {
+            ys.chunks_exact_mut(e).for_each(|y| rms_norm(y, w, eps));
+        });
     }
+    let y = &*y;
+    crate::parallel::par_rows_by(x, e, work, |first, xs| {
+        for (x, y) in xs.iter_mut().zip(&y[first * e..]) {
+            *x += y;
+        }
+    });
 }
 
 /// The frequency of each of the `dims / 2` rotated pairs.

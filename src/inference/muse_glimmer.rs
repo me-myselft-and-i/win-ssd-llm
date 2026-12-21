@@ -21,8 +21,8 @@ use crate::inference::experts::{Dense, Ffn};
 use crate::inference::glm4::{embed, normed, rope_freqs};
 use crate::inference::qmatmul::QMat;
 use crate::inference::qwen3next::{
-    gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax, LayerState, State,
-    PREFILL_CHUNK,
+    attention_gpu, gpu_for, gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax,
+    LayerState, State, PREFILL_CHUNK,
 };
 use crate::inference::weights::Weights;
 use crate::model::gguf::{GgufFile, MetadataValue};
@@ -346,7 +346,32 @@ impl<'a> MuseGlimmer<'a> {
         x.chunks_exact_mut(e)
             .for_each(|x| rms_norm(x, &ones, c.eps));
 
+        // A prompt's layers run whole on the GPU when they can, with RoPE's
+        // cosines and sines computed here as the CPU path computes them.
+        let rope = crate::cuda::gpu_for_attention(n).map(|_| {
+            (0..n)
+                .flat_map(|i| rope_table(&self.freqs, pos + i))
+                .flat_map(|(cos, sin)| [cos, sin])
+                .collect::<Vec<f32>>()
+        });
+        // The GPU holding the residual between whole-layer calls, if any:
+        // it stays there from one layer to the next, fetched only for a
+        // layer that runs another way, or for the logits.
+        let mut held: GpuSlot = None;
         for (il, l) in self.layers.iter().enumerate() {
+            if let Some(rope) = &rope {
+                match self.layer_gpu(il, l, &mut x, n, state, pos, rope, &mut held)? {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return self.redo_on_cpu(state, tokens, want_logits),
+                }
+            }
+            if let Some(g) = held.take() {
+                match g.take_residual(0..n, e) {
+                    Some(r) => x = r,
+                    None => return self.redo_on_cpu(state, tokens, want_logits),
+                }
+            }
             let h = normed(&x, &l.attn_norm, e, c.eps);
             let a = self.attention(il, l, &h, n, state, pos)?;
             add_post_normed(&mut x, a, &l.attn_post_norm, e);
@@ -355,16 +380,140 @@ impl<'a> MuseGlimmer<'a> {
             let f = l.ffn.forward(&h, n)?;
             add_post_normed(&mut x, f, &l.ffn_post_norm, e);
         }
+        let last = match held {
+            Some(g) if !want_logits => {
+                g.drop_residual();
+                None
+            }
+            Some(g) => match g.take_residual(n - 1..n, e) {
+                Some(r) => Some(r),
+                None => return self.redo_on_cpu(state, tokens, want_logits),
+            },
+            None => None,
+        };
         state.pos += n;
 
         if !want_logits {
             return Ok(None);
         }
-        let mut h = x[(n - 1) * e..].to_vec();
+        let mut h = last.unwrap_or_else(|| x[(n - 1) * e..].to_vec());
         rms_norm(&mut h, &self.output_norm, c.eps);
         let mut logits = project(self.output_gpu, &[self.output], &h, 1)?.remove(0);
         scale_logits(&mut logits, c.logit_scale, c.softcap);
         Ok(Some(logits))
+    }
+
+    /// [`Self::forward_batch`] again after a GPU failed while it held the
+    /// residual: the layers' caches are cut back to the batch's start, and
+    /// the failed GPU takes no more calls, so it runs another way.
+    fn redo_on_cpu(
+        &self,
+        state: &mut State,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let keep = state.pos * self.cfg.kv_dim();
+        for ls in &mut state.layers {
+            if let LayerState::Attention { k, v, .. } = ls {
+                k.truncate(keep);
+                v.truncate(keep);
+            }
+        }
+        self.forward_batch(state, tokens, want_logits)
+    }
+
+    /// Layer `il` for the `n` tokens at positions `pos..`, in one GPU call
+    /// ([`crate::cuda::CudaGpu::muse_layer`]), with `rope` their RoPE table
+    /// (n rows of (cos, sin) pairs). The residual is `x`, or, if `held`
+    /// names a GPU, left there by the last layer; the result is left on
+    /// the GPU, which `held` then names. `Some(false)` → run it step by step
+    /// (the residual is still where `held` says); `None` → the residual
+    /// was lost with a GPU's failure.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_gpu(
+        &self,
+        il: usize,
+        l: &Layer,
+        x: &mut Vec<f32>,
+        n: usize,
+        state: &mut State,
+        pos: usize,
+        rope: &[f32],
+        held: &mut GpuSlot,
+    ) -> Result<Option<bool>> {
+        let c = &self.cfg;
+        let Ffn::Dense(d) = &l.ffn else {
+            return Ok(Some(false));
+        };
+        let mats = l.gpu_matrices();
+        let (gpu, resident) = match gpu_for(l.gpu, &mats) {
+            Some(gpu) => (gpu, true),
+            None => {
+                let qs: Vec<_> = mats.iter().map(|m| m.gpu()).collect();
+                match crate::cuda::gpu_for_batch(&qs, n) {
+                    Some(gpu) => (gpu, false),
+                    None => return Ok(Some(false)),
+                }
+            }
+        };
+        let kv_dim = c.kv_dim();
+        let sliding = c.swa[il];
+        let window = sliding.then_some(c.window);
+        // The cache rows from the first one any of the tokens sees.
+        let first = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+        let LayerState::Attention {
+            k: k_cache,
+            v: v_cache,
+            ..
+        } = &mut state.layers[il]
+        else {
+            bail!("layer state does not match the layer type");
+        };
+        ensure!(
+            k_cache.len() == pos * kv_dim && v_cache.len() == k_cache.len(),
+            "KV cache out of step with the position"
+        );
+        let proj: Vec<_> = l.proj.iter().map(|m| m.gpu()).collect();
+        let layer = crate::cuda::MuseLayer {
+            attn_norm: &l.attn_norm,
+            proj: &proj,
+            q_norm: &l.q_norm,
+            k_norm: &l.k_norm,
+            wo: l.wo.gpu(),
+            attn_post_norm: &l.attn_post_norm,
+            ffn_norm: &l.ffn_norm,
+            ffn: [d.gate, d.up, d.down].map(QMat::gpu),
+            ffn_post_norm: &l.ffn_post_norm,
+            attn: crate::cuda::PrefillAttn {
+                n_head: c.n_head,
+                n_head_kv: c.n_head_kv,
+                head_dim: c.head_dim,
+                q0: pos - first,
+                window: window.unwrap_or(0),
+                scale: 1.0 / (c.head_dim as f32).sqrt(),
+            },
+            eps: c.eps,
+            post_eps: POST_NORM_EPS,
+            resident,
+        };
+        let old = first * kv_dim..pos * kv_dim;
+        let kv_old = (&k_cache[old.clone()], &v_cache[old]);
+        // A residual on another GPU comes back here first.
+        if let Some(h) = held.filter(|h| !std::ptr::eq(*h, gpu)) {
+            match h.take_residual(0..n, c.n_embd) {
+                Some(r) => *x = r,
+                None => return Ok(None),
+            }
+            *held = None;
+        }
+        let input = if held.is_some() { None } else { Some(&x[..]) };
+        let Some((k, v)) = gpu.muse_layer(&layer, input, n, kv_old, sliding.then_some(rope)) else {
+            return Ok(Some(false));
+        };
+        *held = Some(gpu);
+        k_cache.extend_from_slice(&k);
+        v_cache.extend_from_slice(&v);
+        Ok(Some(true))
     }
 
     /// Gated attention of layer `il` for `n` tokens at positions `pos..`
@@ -418,12 +567,43 @@ impl<'a> MuseGlimmer<'a> {
         let (k_cache, v_cache) = (&*k_cache, &*v_cache);
 
         // Causal attention; a sliding-window query at p sees positions p + 1
-        // - window ..= p. A unit of work is `per` heads of one token that
-        // share a KV head, so each key and value is read once for all of
-        // them.
+        // - window ..= p. A prompt's runs on the GPU, given the cache rows
+        // from the first one its tokens see.
+        let scale = 1.0 / (hd as f32).sqrt();
+        let shape = (c.n_head, c.n_head_kv, hd);
+        let window = sliding.then_some(c.window);
+        let gpu_out = attention_gpu(&q, k_cache, v_cache, n, pos, shape, window, scale);
+        let mut out = gpu_out.unwrap_or_else(|| self.attend_cpu(il, &q, k_cache, v_cache, n, pos));
+        let work = out.len() * 16;
+        par_rows_by(&mut out, q_dim, work, |first, os| {
+            for (o, g) in os.iter_mut().zip(&gate[first * q_dim..]) {
+                *o *= sigmoid(*g);
+            }
+        });
+        Ok(project(l.gpu, &[l.wo], &out, n)?.remove(0))
+    }
+
+    /// Causal attention of `n` tokens at positions `pos..` of layer `il` on
+    /// the CPU: their queries `q` against the cache rows `k_cache`,
+    /// `v_cache` (which hold them already). n × q_dim, before the gate.
+    fn attend_cpu(
+        &self,
+        il: usize,
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        n: usize,
+        pos: usize,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let hd = c.head_dim;
+        let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
+        let sliding = c.swa[il];
+        let scale = 1.0 / (hd as f32).sqrt();
+        // A unit of work is `per` heads of one token that share a KV head,
+        // so each key and value is read once for all of them.
         let group = c.n_head / c.n_head_kv;
         let per = heads_per_unit(n, c.n_head, group, crate::parallel::cpu_threads());
-        let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0.0; n * q_dim];
         let span = if sliding {
             c.window.min(pos + n)
@@ -467,10 +647,7 @@ impl<'a> MuseGlimmer<'a> {
                 }
             }
         });
-        for (o, g) in out.iter_mut().zip(&gate) {
-            *o *= sigmoid(*g);
-        }
-        Ok(project(l.gpu, &[l.wo], &out, n)?.remove(0))
+        out
     }
 
     /// The queries, keys, values and attention gates of `n` tokens (rows
@@ -536,10 +713,16 @@ fn sigmoid(x: f32) -> f32 {
 /// Norm each row of `y` with the post-norm `w` (eps [`POST_NORM_EPS`]) and
 /// add it to the residual `x`.
 fn add_post_normed(x: &mut [f32], mut y: Vec<f32>, w: &[f32], e: usize) {
-    for (x, y) in x.chunks_exact_mut(e).zip(y.chunks_exact_mut(e)) {
-        rms_norm(y, w, POST_NORM_EPS);
-        x.iter_mut().zip(y.iter()).for_each(|(x, y)| *x += y);
-    }
+    let work = y.len() * 4;
+    par_rows_by(&mut y, e, work, |_, ys| {
+        ys.chunks_exact_mut(e)
+            .for_each(|y| rms_norm(y, w, POST_NORM_EPS));
+    });
+    par_rows_by(x, e, work, |first, xs| {
+        for (x, y) in xs.iter_mut().zip(&y[first * e..]) {
+            *x += y;
+        }
+    });
 }
 
 /// Multiply the logits by `scale`, then soft-cap them at `cap` (0: none).

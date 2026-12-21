@@ -1498,3 +1498,198 @@ extern "C" __global__ void softcap(float* __restrict__ x, float cap, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }
+
+// ---------------------------------------------------------------------------
+// Causal attention for a prompt's tokens. A block of 8 warps takes 8 * RW
+// query rows: apb heads that share a KV head, for 8 * RW / apb consecutive
+// tokens (row r is token r / apb, head r % apb), so each key is loaded once
+// for all of them. Warp w owns rows RW*w .. RW*w + RW - 1. Keys come PA_TILE
+// at a time into shared memory, where lane j computes key j's scores for the
+// warp's rows; the softmax is kept online per row (a running maximum and
+// sum, as in flash attention), and each lane accumulates HD / 32 dimensions
+// of each row's output from V, which the block's warps read together.
+// q: n x n_head * HD (scaled here by scale); K, V: rows of n_head_kv * HD.
+// Token t sits at row q0 + t of K and V and sees rows max(0, q0 + t + 1 -
+// window) ..= q0 + t (window 0: all of them). out: n x n_head * HD.
+// ---------------------------------------------------------------------------
+#define PA_TILE 32
+#define PA_THREADS 256
+
+template <int HD, int RW>
+__device__ __forceinline__ void attn_prefill_t(const float* __restrict__ q,
+                                               const float* __restrict__ K,
+                                               const float* __restrict__ V,
+                                               float* __restrict__ out, int n, int n_head,
+                                               int n_head_kv, int q0, int window, float scale,
+                                               int apb) {
+    const int R = 8 * RW;
+    // Rows padded by 4 floats: lane j reads row j 16 bytes at a time, and
+    // the 8 lanes of each quarter-warp then fall in different banks.
+    const int LD = HD + 4;
+    const int NV = HD / 32;
+    __shared__ __align__(16) float qs[R * LD];
+    __shared__ __align__(16) float kt[PA_TILE * LD];
+    const float neg_inf = __int_as_float(0xff800000);
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int tq = R / apb;
+    int t0 = blockIdx.x * tq;
+    int h0 = blockIdx.y * apb;
+    int kvh = h0 / (n_head / n_head_kv);
+    size_t q_dim = (size_t)n_head * HD, kv_dim = (size_t)n_head_kv * HD;
+    const float* kb = K + (size_t)kvh * HD;
+    const float* vb = V + (size_t)kvh * HD + lane;
+    // Rows past the last token repeat it; their results are not stored.
+    for (int i = threadIdx.x; i < R * (HD / 4); i += PA_THREADS) {
+        int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
+        int t = min(t0 + r / apb, n - 1);
+        float4 v = *reinterpret_cast<const float4*>(q + (size_t)t * q_dim +
+                                                    (size_t)(h0 + r % apb) * HD + d);
+        v.x *= scale;
+        v.y *= scale;
+        v.z *= scale;
+        v.w *= scale;
+        *reinterpret_cast<float4*>(qs + r * LD + d) = v;
+    }
+    int p[RW], lo[RW];
+    float m[RW], l[RW], acc[RW][NV];
+    #pragma unroll
+    for (int r = 0; r < RW; r++) {
+        p[r] = q0 + min(t0 + (warp * RW + r) / apb, n - 1);
+        lo[r] = window > 0 ? max(0, p[r] + 1 - window) : 0;
+        m[r] = neg_inf;
+        l[r] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < NV; i++) acc[r][i] = 0.0f;
+    }
+    // The keys any row of the block sees.
+    int plast = q0 + min(t0 + tq, n) - 1;
+    int pfirst = q0 + t0;
+    int lofirst = window > 0 ? max(0, pfirst + 1 - window) : 0;
+    for (int j0 = lofirst & ~(PA_TILE - 1); j0 <= plast; j0 += PA_TILE) {
+        __syncthreads();  // the previous tile is used up; qs is written
+        for (int i = threadIdx.x; i < PA_TILE * (HD / 4); i += PA_THREADS) {
+            int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
+            int j = j0 + r;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (j <= plast) v = *reinterpret_cast<const float4*>(kb + (size_t)j * kv_dim + d);
+            *reinterpret_cast<float4*>(kt + r * LD + d) = v;
+        }
+        __syncthreads();
+        float s[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; r++) s[r] = 0.0f;
+        const float* kr = kt + lane * LD;
+        const float* qw = qs + warp * RW * LD;
+        #pragma unroll 8
+        for (int d = 0; d < HD; d += 4) {
+            float4 k4 = *reinterpret_cast<const float4*>(kr + d);
+            #pragma unroll
+            for (int r = 0; r < RW; r++) {
+                float4 q4 = *reinterpret_cast<const float4*>(qw + r * LD + d);
+                s[r] = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, fmaf(q4.w, k4.w, s[r]))));
+            }
+        }
+        int j = j0 + lane;
+        float pr[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; r++) {
+            bool sees = j >= lo[r] && j <= p[r];
+            float sv = sees ? s[r] : neg_inf;
+            float mn = fmaxf(m[r], warp_max(sv));
+            // A row may see none of a tile's keys yet (m and mn both -inf).
+            float corr = m[r] == neg_inf ? 0.0f : expf(m[r] - mn);
+            pr[r] = sees ? expf(sv - mn) : 0.0f;
+            l[r] = l[r] * corr + warp_allsum(pr[r]);
+            m[r] = mn;
+            #pragma unroll
+            for (int i = 0; i < NV; i++) acc[r][i] *= corr;
+        }
+        int kn = min(PA_TILE, plast + 1 - j0);
+        for (int k = 0; k < kn; k++) {
+            const float* vr = vb + (size_t)(j0 + k) * kv_dim;
+            float vv[NV];
+            #pragma unroll
+            for (int i = 0; i < NV; i++) vv[i] = vr[32 * i];
+            #pragma unroll
+            for (int r = 0; r < RW; r++) {
+                float pk = __shfl_sync(0xffffffffu, pr[r], k);
+                #pragma unroll
+                for (int i = 0; i < NV; i++) acc[r][i] = fmaf(pk, vv[i], acc[r][i]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RW; r++) {
+        int row = warp * RW + r;
+        int t = t0 + row / apb;
+        if (t >= n) continue;
+        float inv = 1.0f / l[r];
+        float* o = out + (size_t)t * q_dim + (size_t)(h0 + row % apb) * HD + lane;
+        #pragma unroll
+        for (int i = 0; i < NV; i++) o[32 * i] = acc[r][i] * inv;
+    }
+}
+
+// attn_prefill_HD: attn_prefill_t for heads of HD with RW rows per warp, as
+// many as shared memory holds (PrefillKernel on the host).
+#define ATTN_PREFILL(HD, RW)                                                              \
+    extern "C" __global__ void __launch_bounds__(PA_THREADS)                              \
+        attn_prefill_##HD(const float* __restrict__ q, const float* __restrict__ K,       \
+                          const float* __restrict__ V, float* __restrict__ out, int n,    \
+                          int n_head, int n_head_kv, int q0, int window, float scale,     \
+                          int apb) {                                                      \
+        attn_prefill_t<HD, RW>(q, K, V, out, n, n_head, n_head_kv, q0, window, scale, apb); \
+    }
+
+ATTN_PREFILL(64, 4)
+ATTN_PREFILL(128, 4)
+ATTN_PREFILL(256, 1)
+
+// ---- A whole prompt layer on the GPU (Muse Glimmer) -------------------------
+
+// For each of the n tokens (blockIdx.y) and `heads` heads of hd (8 per block,
+// a warp each): y[t, h] = x[t, h], RMS-normed with w (if given) and rotated
+// by RoPE on adjacent pairs (if `rope` is given: n rows of n_rot (cos, sin)
+// pairs, for the first n_rot pairs of each head). Rows of x are x_stride
+// floats apart, rows of y y_stride: so the queries, keys and values can be
+// taken out of one fused projection and the keys and values written straight
+// into the cache rows. As the CPU computes it: x * (inv * w), then the pair.
+extern "C" __global__ void head_norm_rope(const float* __restrict__ x, int x_stride,
+                                          float* __restrict__ y, int y_stride, int heads,
+                                          int hd, const float* __restrict__ w, float eps,
+                                          const float* __restrict__ rope, int n_rot, int n) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int h = blockIdx.x * 8 + warp, t = blockIdx.y;
+    if (h >= heads || t >= n) return;
+    const float* xr = x + (size_t)t * x_stride + (size_t)h * hd;
+    float* yr = y + (size_t)t * y_stride + (size_t)h * hd;
+    float inv = 1.0f;
+    if (w) {
+        float ss = 0.0f;
+        for (int i = lane; i < hd; i += 32) ss += xr[i] * xr[i];
+        ss = warp_allsum(ss);
+        inv = 1.0f / sqrtf(ss / (float)hd + eps);
+    }
+    for (int p = lane; p < (hd >> 1); p += 32) {
+        float a = xr[2 * p], b = xr[2 * p + 1];
+        if (w) {
+            a *= inv * w[2 * p];
+            b *= inv * w[2 * p + 1];
+        }
+        if (rope && p < n_rot) {
+            const float* cs = rope + ((size_t)t * n_rot + p) * 2;
+            float c = cs[0], s = cs[1];
+            float a2 = a * c - b * s, b2 = a * s + b * c;
+            a = a2;
+            b = b2;
+        }
+        yr[2 * p] = a;
+        yr[2 * p + 1] = b;
+    }
+}
+
+// In place: a *= sigmoid(g) over n elements.
+extern "C" __global__ void sigmoid_mul(float* __restrict__ a, const float* __restrict__ g, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] *= 1.0f / (1.0f + expf(-g[i]));
+}
