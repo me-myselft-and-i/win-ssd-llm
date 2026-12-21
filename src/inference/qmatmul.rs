@@ -232,3 +232,45 @@ pub(crate) fn random_quant_matrix(dtype: GgmlType, rows: usize, cols: usize, see
     }
     bytes
 }
+
+#[cfg(test)]
+mod benches {
+    use super::*;
+
+    /// One-token products over a layer's worth of Q4_K matrices (12 of a
+    /// 30B model's feed-forward size, more than any cache holds), in GB/s
+    /// of weights read: compare with the machine's memory bandwidth.
+    /// `cargo test --release bench_matvec_q4k -- --ignored --nocapture`,
+    /// with SSD_LLM_THREADS to try thread counts.
+    #[test]
+    #[ignore]
+    fn bench_matvec_q4k() {
+        let (e, ff) = (6656, 19968);
+        let mats: Vec<Vec<u8>> = (0..12)
+            .map(|i| random_quant_matrix(GgmlType::Q4K, ff, e, i + 1))
+            .collect();
+        let x: Vec<f32> = (0..e)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 64.0)
+            .collect();
+        let bytes: usize = mats.iter().map(|m| m.len()).sum();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for m in &mats {
+                let q = QMat {
+                    data: m,
+                    dtype: GgmlType::Q4K,
+                    rows: ff,
+                    cols: e,
+                };
+                matvec_many(&[(q, &x)]).unwrap();
+            }
+            let s = t.elapsed().as_secs_f64();
+            let threads = crate::parallel::cpu_threads();
+            eprintln!(
+                "{threads} threads: {:.1} ms, {:.1} GB/s",
+                s * 1e3,
+                bytes as f64 / s / 1e9
+            );
+        }
+    }
+}

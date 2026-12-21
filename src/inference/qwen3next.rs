@@ -22,11 +22,14 @@
 use crate::cuda::placement::{place_layers, runs, spread};
 use crate::cuda::{CudaGpu, GpuSlot};
 use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
-use crate::inference::chat_template::{without_thinking, ChatTemplateFormat};
+use crate::inference::chat_template::{
+    muse_glimmer_system, muse_glimmer_turn, without_thinking, ChatTemplateFormat,
+};
 use crate::inference::deepseek2::{self, DeepSeek2};
 use crate::inference::experts::{hot_experts_setting, plan_hot_experts, Dense, Ffn, Moe, Routing};
 use crate::inference::gemma4::{self, Gemma4};
 use crate::inference::glm4::{self, Glm4};
+use crate::inference::muse_glimmer::{self, MuseGlimmer};
 use crate::inference::qmatmul::{project_cpu, QMat};
 use crate::inference::qwen4exp::{
     HyperMix, IndexState, Indexer, IndexerShape, NgramHash, Ple, PleState, Rope, Streams,
@@ -43,9 +46,9 @@ use std::time::Instant;
 
 pub const ARCH: &str = "qwen3next";
 
-/// The architectures this module runs (Gemma 4, GLM-4 and DeepSeek-V2
-/// through [`Model`]).
-pub const ARCHS: [&str; 8] = [
+/// The architectures this module runs (Gemma 4, GLM-4, DeepSeek-V2 and
+/// Muse Glimmer through [`Model`]).
+pub const ARCHS: [&str; 9] = [
     ARCH,
     "qwen35",
     "qwen35moe",
@@ -54,6 +57,7 @@ pub const ARCHS: [&str; 8] = [
     glm4::ARCH,
     glm4::ARCH_MOE,
     deepseek2::ARCH,
+    muse_glimmer::ARCH,
 ];
 
 /// Whether a GGUF of architecture `arch` is run by this module.
@@ -62,7 +66,7 @@ pub fn supports_arch(arch: &str) -> bool {
 }
 
 /// Prompt tokens processed together by `prefill`; bounds its memory use.
-pub(super) const PREFILL_CHUNK: usize = 256;
+pub(super) const PREFILL_CHUNK: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -112,6 +116,7 @@ impl Config {
             supports_arch(&arch)
                 && arch != gemma4::ARCH
                 && arch != deepseek2::ARCH
+                && arch != muse_glimmer::ARCH
                 && !glm4::supports_arch(&arch),
             "architecture {arch} is not a Qwen3-Next variant"
         );
@@ -444,8 +449,7 @@ pub(super) fn gpu_prefix<'a>(
         return None;
     }
     let limit = crate::cuda::gpu_layer_limit().unwrap_or(usize::MAX);
-    let (layers, experts): (Vec<Vec<_>>, Vec<usize>) = layers
-        .take(limit)
+    let (mut layers, mut experts): (Vec<Vec<_>>, Vec<usize>) = layers
         .map(|(ms, experts)| {
             // Matrices without a GPU kernel run on the CPU either way.
             let ms = ms.into_iter();
@@ -453,6 +457,17 @@ pub(super) fn gpu_prefix<'a>(
             (ms.map(QMat::gpu).collect(), experts)
         })
         .unzip();
+    // If some layers will stay on the CPU, large batches run their
+    // projections on the first GPU, uploading them per call: keep room for
+    // that beside the resident layers.
+    let bytes: usize = layers.iter().flatten().map(|m| m.data.len()).sum();
+    let room: usize = gpus.iter().map(|g| g.cache_room()).sum();
+    if crate::cuda::gpu_batch_min().is_some() && (limit < layers.len() || bytes > room) {
+        let need = layers.iter().map(|ms| crate::cuda::batch_room(ms)).max();
+        gpus[0].keep_free(need.unwrap_or(0));
+    }
+    layers.truncate(limit);
+    experts.truncate(limit);
     let keep_experts = hot_experts_setting().is_some() && experts.iter().any(|&b| b > 0);
     let preferred = if gpus.len() > 1 && keep_experts {
         let sizes: Vec<usize> = layers
@@ -1473,12 +1488,17 @@ pub(super) fn place_output(output: QMat) -> GpuSlot {
 
 /// Products of the matrices `ms` (all with the same `cols`) with the same
 /// `n` token-major inputs `x`; one token-major output per matrix. They run
-/// on the GPU `planned` for them when all of them can be kept in its VRAM,
-/// else on the CPU.
+/// on the GPU `planned` for them when all of them can be kept in its VRAM;
+/// else, for a large batch, on a GPU they are uploaded to for this call
+/// (see [`crate::cuda::gpu_for_batch`]); else on the CPU.
 pub(super) fn project(planned: GpuSlot, ms: &[QMat], x: &[f32], n: usize) -> Result<Vec<Vec<f32>>> {
+    let qs: Vec<_> = ms.iter().map(|m| m.gpu()).collect();
     if let Some(gpu) = gpu_for(planned, ms) {
-        let qs: Vec<_> = ms.iter().map(|m| m.gpu()).collect();
         if let Some(ys) = gpu.project_q(&qs, x, n) {
+            return Ok(ys);
+        }
+    } else if let Some(gpu) = crate::cuda::gpu_for_batch(&qs, n) {
+        if let Some(ys) = gpu.project_q_once(&qs, x, n) {
             return Ok(ys);
         }
     }
@@ -1574,12 +1594,13 @@ fn resume_with(
 }
 
 /// A model run by this module: the Qwen3-Next family, Gemma 4,
-/// GLM-4 or DeepSeek-V2.
+/// GLM-4, DeepSeek-V2 or Muse Glimmer.
 pub enum Model<'a> {
     Qwen(Box<Qwen3Next<'a>>),
     Gemma4(Box<Gemma4<'a>>),
     Glm4(Box<Glm4<'a>>),
     DeepSeek2(Box<DeepSeek2<'a>>),
+    MuseGlimmer(Box<MuseGlimmer<'a>>),
 }
 
 impl<'a> Model<'a> {
@@ -1588,6 +1609,7 @@ impl<'a> Model<'a> {
             gemma4::ARCH => Self::Gemma4(Box::new(Gemma4::load(files)?)),
             glm4::ARCH | glm4::ARCH_MOE => Self::Glm4(Box::new(Glm4::load(files)?)),
             deepseek2::ARCH => Self::DeepSeek2(Box::new(DeepSeek2::load(files)?)),
+            muse_glimmer::ARCH => Self::MuseGlimmer(Box::new(MuseGlimmer::load(files)?)),
             _ => Self::Qwen(Box::new(Qwen3Next::load(files)?)),
         })
     }
@@ -1598,6 +1620,7 @@ impl<'a> Model<'a> {
             Self::Gemma4(m) => m.new_state(),
             Self::Glm4(m) => m.new_state(),
             Self::DeepSeek2(m) => m.new_state(),
+            Self::MuseGlimmer(m) => m.new_state(),
         }
     }
 
@@ -1607,6 +1630,7 @@ impl<'a> Model<'a> {
             Self::Gemma4(m) => m.prefill(state, tokens),
             Self::Glm4(m) => m.prefill(state, tokens),
             Self::DeepSeek2(m) => m.prefill(state, tokens),
+            Self::MuseGlimmer(m) => m.prefill(state, tokens),
         }
     }
 
@@ -1621,6 +1645,7 @@ impl<'a> Model<'a> {
             Self::Gemma4(m) => m.forward(state, token, want_logits),
             Self::Glm4(m) => m.forward(state, token, want_logits),
             Self::DeepSeek2(m) => m.forward(state, token, want_logits),
+            Self::MuseGlimmer(m) => m.forward(state, token, want_logits),
         }
     }
 
@@ -1652,6 +1677,10 @@ pub enum Template {
     DeepSeek2,
     /// DeepSeek-V2.5 and later: `<｜User｜>text<｜Assistant｜>`.
     DeepSeek3,
+    /// Muse Glimmer: `<|start|>role<|message|>text<|eot|>`, always with a
+    /// system turn; the model addresses its messages (`to=self` for its
+    /// thinking, `to=user` for the answer).
+    MuseGlimmer,
 }
 
 impl Template {
@@ -1664,6 +1693,7 @@ impl Template {
             deepseek2::ARCH => Self::DeepSeek2,
             gemma4::ARCH => Self::Gemma4,
             glm4::ARCH | glm4::ARCH_MOE => Self::Glm4,
+            muse_glimmer::ARCH => Self::MuseGlimmer,
             _ => Self::ChatMl,
         }
     }
@@ -1717,6 +1747,7 @@ impl Template {
                 "assistant" => format!("<｜Assistant｜>{text}{DEEPSEEK_EOS}"),
                 _ => format!("{text}\n\n"),
             },
+            Self::MuseGlimmer => muse_glimmer_turn(role, text),
         }
     }
 
@@ -1729,6 +1760,7 @@ impl Template {
             Self::Glm47 => "<|assistant|><think>",
             Self::DeepSeek2 => "Assistant:",
             Self::DeepSeek3 => "<｜Assistant｜>",
+            Self::MuseGlimmer => "<|start|>assistant",
         }
     }
 
@@ -1739,6 +1771,7 @@ impl Template {
             Self::Gemma4 => "<turn|>\n",
             Self::Glm4 | Self::Glm47 => "",
             Self::DeepSeek2 | Self::DeepSeek3 => DEEPSEEK_EOS,
+            Self::MuseGlimmer => "<|eot|>",
         }
     }
 
@@ -1749,6 +1782,8 @@ impl Template {
             Self::Gemma4 => &["<turn|>", "<eos>"],
             Self::Glm4 | Self::Glm47 => &["<|endoftext|>", "<|user|>", "<|observation|>"],
             Self::DeepSeek2 | Self::DeepSeek3 => &[DEEPSEEK_EOS],
+            // Not `<|eom|>`, which ends a message within the reply.
+            Self::MuseGlimmer => &["<|eot|>", "<|end_of_text|>"],
         }
     }
 
@@ -1761,11 +1796,16 @@ impl Template {
             Self::Glm4 | Self::Glm47 => "<|user|>",
             Self::DeepSeek2 => "\n\nAssistant:",
             Self::DeepSeek3 => "<｜User｜>",
+            Self::MuseGlimmer => "<|start|>",
         };
         if prompt.contains(marker) {
             return prompt.to_string();
         }
-        let system = system.map(|s| self.turn("system", s)).unwrap_or_default();
+        let system = match self {
+            // The template always has a system turn.
+            Self::MuseGlimmer => self.turn("system", &muse_glimmer_system(system)),
+            _ => system.map(|s| self.turn("system", s)).unwrap_or_default(),
+        };
         format!(
             "{system}{}{}",
             self.turn("user", prompt),
@@ -1782,6 +1822,7 @@ impl Template {
             Self::Glm47 => ChatTemplateFormat::Glm47,
             Self::DeepSeek2 => ChatTemplateFormat::DeepSeek2,
             Self::DeepSeek3 => ChatTemplateFormat::DeepSeek3,
+            Self::MuseGlimmer => ChatTemplateFormat::MuseGlimmer,
         }
     }
 }
@@ -1819,9 +1860,13 @@ impl<'a> Session<'a> {
                 .iter()
                 .filter_map(|t| tokenizer.token_id(t)),
         );
-        // llama.cpp always starts Gemma 4 and DeepSeek prompts with <bos>.
+        // llama.cpp always starts Gemma 4, DeepSeek and Muse Glimmer prompts
+        // with <bos> (and Muse Glimmer's template writes it).
         let mut prefix: Vec<u32> = match template {
-            Template::Gemma4 | Template::DeepSeek2 | Template::DeepSeek3 => files
+            Template::Gemma4
+            | Template::DeepSeek2
+            | Template::DeepSeek3
+            | Template::MuseGlimmer => files
                 .gguf
                 .metadata
                 .get("tokenizer.ggml.bos_token_id")
