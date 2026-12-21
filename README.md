@@ -136,6 +136,7 @@ cargo build --release --features cuda
 - **Several GPUs:** all NVIDIA GPUs are used for one model. Layers fill the one with the most free VRAM first, then the next, and the startup message lists which layers went where; a model that fits on the first GPU stays there. This adds up VRAM, it doesn't run the GPUs in parallel: a token goes through them one after the other, crossing once per GPU, so a GPU on a slow link such as Thunderbolt loses little. `SSD_LLM_CUDA_DEVICE` picks the GPUs and their order. Two limits: a Gemma 4 model split over GPUs runs its layers one round trip at a time, several times slower than on one GPU, and mixture-of-experts models only fill more VRAM with `SSD_LLM_HOT_EXPERTS` (layers are then spread in proportion to free VRAM, and each GPU keeps its own layers' experts). Tested by treating one GPU as two (`SSD_LLM_CUDA_DEVICE=0,0`), not yet on two physical GPUs.
 - **Whole tokens on the GPU:** for a dense Llama-style model, each generated token runs through all of its GPU layers in one go, including RMSNorm, RoPE and attention over a VRAM copy of those layers' KV cache, with one copy to the GPU and one back per token; then it continues through the CPU layers. The KV copy grows as the context does and needs `n_gpu_layers × 2 × kv_dim × 4` bytes per token (256 KB for all of Mistral 7B); if it doesn't fit, the GPU layers run one at a time with attention on the CPU.
 - **Prompts through CPU layers:** a batch of 32 tokens or more (a prompt) runs the projections and dense feed-forwards of the layers kept on the CPU on the GPU anyway, copying their weights over for that call, as llama.cpp does: the GPU computes a large batch so much faster that it more than pays for the copy. The GPU split keeps room in VRAM for it (one layer's feed-forward and its activations), which can leave a layer or two fewer on the GPU. Qwen3-Next-path models only (Qwen3.5, Qwen3-Next, GLM, DeepSeek, Muse Glimmer…); the routed experts of mixture-of-experts models stay on the CPU. `SSD_LLM_GPU_BATCH` changes the threshold.
+- **Tensor cores for prompts:** on GPUs of compute capability 8.0 and later, quantized matrices multiply 64 tokens or more with int8 `mma.sync` kernels, 64 rows × 64 tokens per block, so each weight is read once per 64 tokens. Fewer tokens, such as draft checks, keep the `dp4a` kernels, whose numbers for a token don't depend on how many tokens are in the call.
 - At startup, `ssd-llm` prints `✓ CUDA GPU acceleration active: <GPU> …`, or the reason it fell back to the CPU.
 
 | Environment variable | Effect |
@@ -144,6 +145,7 @@ cargo build --release --features cuda
 | `SSD_LLM_CUDA_DEVICE=N[,N…]` | Use these GPUs, in this order, e.g. `1` or `1,0` (default: all, most free VRAM first) |
 | `SSD_LLM_CUDA_VRAM_MB=N[,N…]` | Limit each GPU's weight cache to N MiB, or give one number per GPU in the order above (default: free VRAM minus 1 GiB) |
 | `SSD_LLM_GPU_LAYERS=N` | Run at most the first N layers on the GPU (`--gpu-layers` overrides it) |
+| `SSD_LLM_TENSOR_CORES=0` | Don't use the tensor-core kernels (GPUs of compute capability 8.0 and later) for prompts of 64 tokens or more |
 | `SSD_LLM_GPU_BATCH=N` | Batches of at least N tokens (default 32) run the CPU layers' projections on the GPU, copying their weights per call; `0` turns this off |
 | `SSD_LLM_HOT_EXPERTS=auto\|N` | Qwen3-Next MoE models: keep up to N often-used experts per layer in VRAM (`auto`: as many as fit). Off by default and with `0`; see below |
 
@@ -253,7 +255,7 @@ ssd-llm run Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompt "Write a Python functio
 - The model thinks in a message to itself before it answers: a reply looks like ` to=self<|message|>…<|eom|><|start|>assistant to=user<|message|>answer`, and the headers are printed as they are. A reply ends at `<|eot|>`. In a chat, earlier replies keep only their answer.
 - Not supported: image and video input, tools, the DFlash draft model.
 - Checked against llama.cpp b13550 on Muse Glimmer 1.5 Q4_K: the same token ids for 10 sample texts (code, numbers, several scripts, special tokens). At temperature 0, one of three replies is the same as llama.cpp's; the other two part after about 230 characters, each where the two best tokens are nearly tied (47.6% against 45.5%, and 28.3% against 26.0%).
-- Speed on an RTX 5070 Laptop (8 GB) with an i9-14900HX and 96 GB of RAM: 21 of 52 layers stay on the GPU; about 35 tok/s prefill and 4.5–4.9 tok/s generation (llama.cpp b13550 on the same machine: 105 and 4.4).
+- Speed on an RTX 5070 Laptop (8 GB) with an i9-14900HX and 96 GB of RAM: 21 of 52 layers stay on the GPU; 51–57 tok/s prefill on a 1413-token prompt and 4.5–4.9 tok/s generation (llama.cpp b13550 on the same machine: 105 and 4.4).
 
 ## Quick Start
 
