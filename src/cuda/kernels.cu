@@ -877,6 +877,224 @@ QUANT_KERNELS(q4_k, FmtQ4_K, MmqQ4_K, 1, 2, 2, 4)
 QUANT_KERNELS(q5_k, FmtQ5_K, MmqQ5_K, 2, 4, 4, 4)
 QUANT_KERNELS(q6_k, FmtQ6_K, MmqQ6_K, 1, 1, 1, 1)
 
+// ---------------------------------------------------------------------------
+// Tensor-core integer matmul for prompts (sm_80 and later): a block computes
+// TC_BM rows x TC_BN tokens. For each superblock its warps decode the tile's
+// weights to signed bytes with the format's decq, a row per warp step as the
+// mmq kernels do, into shared memory beside the tile's quantized inputs; then
+// mma.sync multiplies a sub-block at a time (32 weights, or 16 for Q6_K,
+// whose scales cover 16) to exact int32 dots, scaled as mmq_acc scales them.
+// A weight is read once per TC_BN tokens, not once per 8. The dots are summed
+// in another order than in the mmq kernels, so a token's result here differs
+// from theirs in the last bits; the host uses these only from TC_MIN_TOKENS
+// tokens, so drafts are still checked with the numbers decoding computes.
+// ---------------------------------------------------------------------------
+#define TC_BM 64
+#define TC_BN 64
+#define TC_THREADS 128
+// Bytes per row of the shared tiles: 256 + 16, so the 32 four-byte fragment
+// loads of a warp (8 rows x 4 offsets) fall in 32 different banks.
+#define TC_LD 272
+
+// One k-step of SUB weights: the mma and its fragments, loaded from tiles of
+// TC_LD-byte rows (PTX ISA, "Matrix fragments for mma.m16n8k32/k16" with
+// .s8: g = lane / 4 picks the row or token, q = lane % 4 the bytes).
+template <int SUB>
+struct TcStep;
+template <>
+struct TcStep<32> {
+    static const int AR = 4, BR = 2;
+    __device__ static void lda(int* a, const signed char* t, int k0, int g, int q) {
+        const signed char* p = t + g * TC_LD + k0 + q * 4;
+        a[0] = *reinterpret_cast<const int*>(p);
+        a[1] = *reinterpret_cast<const int*>(p + 8 * TC_LD);
+        a[2] = *reinterpret_cast<const int*>(p + 16);
+        a[3] = *reinterpret_cast<const int*>(p + 8 * TC_LD + 16);
+    }
+    __device__ static void ldb(int* b, const signed char* t, int k0, int g, int q) {
+        const signed char* p = t + g * TC_LD + k0 + q * 4;
+        b[0] = *reinterpret_cast<const int*>(p);
+        b[1] = *reinterpret_cast<const int*>(p + 16);
+    }
+    __device__ static void mma(int* c, const int* a, const int* b) {
+#if __CUDA_ARCH__ >= 800
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+    }
+};
+template <>
+struct TcStep<16> {
+    static const int AR = 2, BR = 1;
+    __device__ static void lda(int* a, const signed char* t, int k0, int g, int q) {
+        const signed char* p = t + g * TC_LD + k0 + q * 4;
+        a[0] = *reinterpret_cast<const int*>(p);
+        a[1] = *reinterpret_cast<const int*>(p + 8 * TC_LD);
+    }
+    __device__ static void ldb(int* b, const signed char* t, int k0, int g, int q) {
+        b[0] = *reinterpret_cast<const int*>(t + g * TC_LD + k0 + q * 4);
+    }
+    __device__ static void mma(int* c, const int* a, const int* b) {
+#if __CUDA_ARCH__ >= 800
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+#endif
+    }
+};
+
+// Y = W x for the tile of rows blockIdx.x * TC_BM.. and tokens blockIdx.y *
+// TC_BN..; inputs as for qmmq. in_dim must be a multiple of 256. Four warps
+// in a 2 x 2 grid, each computing 32 rows x 32 tokens (2 x 4 mma tiles).
+template <class F, class Q, int SUB>
+__device__ __forceinline__ void qmmq_tc(const u8* __restrict__ W,
+                                        const signed char* __restrict__ Xq,
+                                        const float* __restrict__ Xd, float* __restrict__ Y,
+                                        int out_dim, int in_dim, int n_tok) {
+    typedef TcStep<SUB> S;
+    const int NS = 256 / SUB;      // sub-blocks per superblock
+    const int LPS = SUB / 8;       // lanes per sub-block in decq
+    __shared__ __align__(16) signed char wt[TC_BM * TC_LD];
+    __shared__ __align__(16) signed char xt[TC_BN * TC_LD];
+    __shared__ float wa[TC_BM][NS];
+    __shared__ float wm[TC_BM][Q::MIN ? NS : 1];
+    __shared__ float xd[TC_BN][8];
+    __shared__ int xsum[TC_BN][Q::MIN ? 8 : 1];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int g = lane >> 2, q = lane & 3;
+    int row0 = blockIdx.x * TC_BM, t0 = blockIdx.y * TC_BN;
+    int nsb = in_dim >> 8, nblk = in_dim >> 5;
+    size_t row_bytes = (size_t)nsb * F::SB;
+    int wr = (warp & 1) * 32, wn = (warp >> 1) * 32;
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int k = 0; k < 4; k++) acc[i][j][k] = 0.0f;
+    for (int s = 0; s < nsb; s++) {
+        // Rows and tokens past the end repeat the last one; their results
+        // are not stored.
+        for (int r = warp; r < TC_BM; r += TC_THREADS / 32) {
+            int row = min(row0 + r, out_dim - 1);
+            int v0, v1;
+            float a, m;
+            Q::decq(W + (size_t)row * row_bytes + (size_t)s * F::SB, lane, v0, v1, a, m);
+            *reinterpret_cast<int2*>(wt + r * TC_LD + lane * 8) = make_int2(v0, v1);
+            if (lane % LPS == 0) {
+                wa[r][lane / LPS] = a;
+                if (Q::MIN) wm[r][lane / LPS] = m;
+            }
+        }
+        for (int i = threadIdx.x; i < TC_BN * 16; i += TC_THREADS) {
+            int t = i >> 4, c = i & 15;
+            int tok = min(t0 + t, n_tok - 1);
+            *reinterpret_cast<int4*>(xt + t * TC_LD + c * 16) =
+                *reinterpret_cast<const int4*>(Xq + (size_t)tok * in_dim + s * 256 + c * 16);
+        }
+        for (int i = threadIdx.x; i < TC_BN * 8; i += TC_THREADS) {
+            int t = i >> 3, b = i & 7;
+            int tok = min(t0 + t, n_tok - 1);
+            xd[t][b] = Xd[(size_t)tok * nblk + s * 8 + b];
+        }
+        __syncthreads();
+        if (Q::MIN) {
+            for (int i = threadIdx.x; i < TC_BN * 8; i += TC_THREADS) {
+                int t = i >> 3, b = i & 7;
+                const int* p = reinterpret_cast<const int*>(xt + t * TC_LD + b * 32);
+                int sum = 0;
+                #pragma unroll
+                for (int k = 0; k < 8; k++) sum = dp4a(0x01010101, p[k], sum);
+                xsum[t][b] = sum;
+            }
+            __syncthreads();
+        }
+        #pragma unroll 2
+        for (int j = 0; j < NS; j++) {
+            int k0 = j * SUB, xb = k0 >> 5;
+            int a[2][S::AR], b[4][S::BR], c[2][4][4];
+            #pragma unroll
+            for (int mt = 0; mt < 2; mt++) S::lda(a[mt], wt + (wr + mt * 16) * TC_LD, k0, g, q);
+            #pragma unroll
+            for (int nt = 0; nt < 4; nt++) S::ldb(b[nt], xt + (wn + nt * 8) * TC_LD, k0, g, q);
+            #pragma unroll
+            for (int mt = 0; mt < 2; mt++)
+                #pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; k++) c[mt][nt][k] = 0;
+                    S::mma(c[mt][nt], a[mt], b[nt]);
+                }
+            // c[mt][nt][k]: row wr + 16mt + g + 8(k / 2), token wn + 8nt + 2q + k % 2.
+            float ra[2][2], rm[2][2], td[4][2];
+            int ts[4][2];
+            #pragma unroll
+            for (int mt = 0; mt < 2; mt++)
+                #pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    int r = wr + mt * 16 + g + h * 8;
+                    ra[mt][h] = wa[r][j];
+                    rm[mt][h] = Q::MIN ? wm[r][j] : 0.0f;
+                }
+            #pragma unroll
+            for (int nt = 0; nt < 4; nt++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    int t = wn + nt * 8 + q * 2 + e;
+                    td[nt][e] = xd[t][xb];
+                    ts[nt][e] = Q::MIN ? xsum[t][xb] : 0;
+                }
+            #pragma unroll
+            for (int mt = 0; mt < 2; mt++)
+                #pragma unroll
+                for (int nt = 0; nt < 4; nt++)
+                    #pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        int h = k >> 1, e = k & 1;
+                        if (Q::MIN)
+                            acc[mt][nt][k] = mmq_acc(acc[mt][nt][k], td[nt][e], ra[mt][h],
+                                                     rm[mt][h], c[mt][nt][k], ts[nt][e]);
+                        else
+                            acc[mt][nt][k] = __fmaf_rn(__fmul_rn(td[nt][e], ra[mt][h]),
+                                                       (float)c[mt][nt][k], acc[mt][nt][k]);
+                    }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+        #pragma unroll
+        for (int nt = 0; nt < 4; nt++)
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                int row = row0 + wr + mt * 16 + g + (k >> 1) * 8;
+                int tok = t0 + wn + nt * 8 + q * 2 + (k & 1);
+                if (row < out_dim && tok < n_tok) Y[(size_t)tok * out_dim + row] = acc[mt][nt][k];
+            }
+}
+
+// mmqtc_NAME: qmmq_tc for a format whose decq scales cover SUB weights.
+#define TC_KERNEL(NAME, FMT, MMQ, SUB)                                                   \
+    extern "C" __global__ void __launch_bounds__(TC_THREADS)                             \
+        mmqtc_##NAME(const u8* __restrict__ W, const signed char* __restrict__ Xq,       \
+                     const float* __restrict__ Xd, float* __restrict__ Y, int out_dim,   \
+                     int in_dim, int n_tok) {                                            \
+        qmmq_tc<FMT, MMQ, SUB>(W, Xq, Xd, Y, out_dim, in_dim, n_tok);                    \
+    }
+
+TC_KERNEL(q4_0, FmtQ4_0, MmqQ4_0, 32)
+TC_KERNEL(q8_0, FmtQ8_0, MmqQ8_0, 32)
+TC_KERNEL(q5_0, FmtQ5_0, MmqQ5_0, 32)
+TC_KERNEL(q4_k, FmtQ4_K, MmqQ4_K, 32)
+TC_KERNEL(q5_k, FmtQ5_K, MmqQ5_K, 32)
+TC_KERNEL(q6_k, FmtQ6_K, MmqQ6_K, 16)
+
 
 // In place: h[i] += o[i].
 extern "C" __global__ void add_inplace(float* __restrict__ h, const float* __restrict__ o, int n) {

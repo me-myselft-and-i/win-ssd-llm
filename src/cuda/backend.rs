@@ -126,6 +126,26 @@ struct QKernels {
     gmatvec: CudaFunction,
     /// Integer kernels, for tiles of 1, 2, 4 and 8 tokens.
     mmq: [CudaFunction; 4],
+    /// The tensor-core integer kernel (`mmqtc_*`), for prompts; `None`
+    /// before compute capability 8.0 or with `SSD_LLM_TENSOR_CORES=0`.
+    tc: Option<CudaFunction>,
+}
+
+/// Tokens from which a quantized matmul uses the tensor-core kernel. Fewer
+/// tokens keep the `mmq*_` kernels, whose results for a token don't depend
+/// on how many tokens are in the call, so drafts are checked with the
+/// numbers plain decoding computes.
+const TC_MIN_TOKENS: usize = 64;
+/// Rows and tokens of a tensor-core block (`TC_BM`, `TC_BN` in kernels.cu).
+const TC_TILE: usize = 64;
+/// Threads of a tensor-core block (`TC_THREADS` in kernels.cu).
+const TC_THREADS: u32 = 128;
+
+/// Whether the tensor-core kernels may be used on a GPU of compute
+/// capability `cc`: from 8.0 (int8 `mma.sync`), unless
+/// `SSD_LLM_TENSOR_CORES=0`.
+fn tensor_cores(cc: (i32, i32)) -> bool {
+    cc.0 >= 8 && std::env::var("SSD_LLM_TENSOR_CORES").map_or(true, |v| v.trim() != "0")
 }
 
 /// Inputs quantized for the `mmq*_` kernels: int8 values and one scale per
@@ -1409,7 +1429,8 @@ impl Inner {
             DevWeight::Quant { buf, fmt } => {
                 // Integer dot products with int8 inputs, one token or several:
                 // a token gets the same numbers either way.
-                let [mmq1, mmq2, mmq4, mmq8] = &self.qkernels[*fmt as usize].mmq;
+                let kernels = &self.qkernels[*fmt as usize];
+                let [mmq1, mmq2, mmq4, mmq8] = &kernels.mmq;
                 let (mmq, tile) = match n_tok {
                     1 => (mmq1, 1),
                     2 => (mmq2, 2),
@@ -1425,7 +1446,12 @@ impl Inner {
                         &own
                     }
                 };
-                self.launch_mmq((mmq, tile, *fmt), buf, xq, y, out_dim, in_dim, n_tok)
+                match &kernels.tc {
+                    Some(tc) if n_tok >= TC_MIN_TOKENS && in_dim.is_multiple_of(QK_SUPER) => {
+                        self.launch_mmq_tc(tc, buf, xq, y, out_dim, in_dim, n_tok)
+                    }
+                    _ => self.launch_mmq((mmq, tile, *fmt), buf, xq, y, out_dim, in_dim, n_tok),
+                }
             }
             DevWeight::Norm(_) => unreachable!("norm weights are not matrices"),
         }
@@ -1504,6 +1530,45 @@ impl Inner {
         // holds out_dim rows of in_dim weights in its format, xq and xd the
         // quantized n_tok x in_dim inputs, y n_tok*out_dim.
         unsafe { b.launch(tiled_cfg(out_dim.div_ceil(fmt.mmq_rows(tile)), n_tok, tile)) }?;
+        Ok(())
+    }
+
+    /// [`Self::launch_mmq`] with the tensor-core kernel `tc` (an `mmqtc_*`
+    /// kernel); in_dim must be a multiple of [`QK_SUPER`].
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mmq_tc(
+        &self,
+        tc: &CudaFunction,
+        buf: &CudaSlice<u16>,
+        xq: &Q8Input,
+        y: &mut CudaViewMut<f32>,
+        out_dim: usize,
+        in_dim: usize,
+        n_tok: usize,
+    ) -> Result<(), DriverError> {
+        assert!(xq.q.len() >= n_tok * in_dim && in_dim.is_multiple_of(QK_SUPER));
+        let (out_i, in_i, nt_i) = (out_dim as i32, in_dim as i32, n_tok as i32);
+        let cfg = LaunchConfig {
+            grid_dim: (
+                out_dim.div_ceil(TC_TILE) as u32,
+                n_tok.div_ceil(TC_TILE) as u32,
+                1,
+            ),
+            block_dim: (TC_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = self.stream.launch_builder(tc);
+        b.arg(buf)
+            .arg(&xq.q)
+            .arg(&xq.d)
+            .arg(y)
+            .arg(&out_i)
+            .arg(&in_i)
+            .arg(&nt_i);
+        // SAFETY: argument types and order match the `mmqtc_*` kernels; buf
+        // holds out_dim rows of in_dim weights (whole superblocks) in its
+        // format, xq the quantized n_tok x in_dim inputs, y n_tok*out_dim.
+        unsafe { b.launch(cfg) }?;
         Ok(())
     }
 
@@ -2795,6 +2860,11 @@ fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> 
                     load(&format!("mmq4_{n}"))?,
                     load(&format!("mmq8_{n}"))?,
                 ],
+                tc: if tensor_cores(cc) {
+                    Some(load(&format!("mmqtc_{n}"))?)
+                } else {
+                    None
+                },
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -3355,6 +3425,96 @@ mod tests {
                     .remove(0);
                 assert_eq!(part[..], all[..n_tok * rows], "{dtype:?}, {n_tok} tokens");
             }
+        }
+    }
+
+    /// Prompt-sized batches (the tensor-core kernels on GPUs that have
+    /// them): every format, row counts that leave a partial row tile, token
+    /// counts that leave a partial token tile and that span chunks.
+    #[test]
+    fn test_cuda_quantized_prompt_batches_match_cpu() {
+        let Some(g) = gpu() else { return };
+        if !tensor_cores(g.compute_capability) {
+            eprintln!("no tensor-core kernels here; checking the mmq kernels");
+        }
+        for (rows, cols) in [(301, 1280), (37, 256)] {
+            for (i, dtype) in QUANT_TYPES.into_iter().enumerate() {
+                let data = random_quant_matrix(dtype, rows, cols, 60 + i as u64);
+                let m = QMatrix {
+                    data: &data,
+                    dtype,
+                    rows,
+                    cols,
+                };
+                for n_tok in [TC_MIN_TOKENS, 100, TOKEN_CHUNK + 70] {
+                    let xs = data_n(n_tok * cols, 3 + n_tok as u32);
+                    let got = g.project_q(&[m], &xs, n_tok).expect("ran on GPU");
+                    assert_close_scaled(
+                        &got[0],
+                        &qmatmul_cpu(&m, &q8_round(&xs), n_tok),
+                        &format!("{dtype:?}, {rows}x{cols}, {n_tok} tokens"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Kernel time of a 30B-sized matrix (19968 x 6656) for 512 tokens,
+    /// with the `mmq8_*` and, where there are any, the tensor-core kernels.
+    #[test]
+    #[ignore]
+    fn bench_prompt_matmul() {
+        let Some(g) = gpu() else { return };
+        let (rows, cols, n_tok) = (19968, 6656, 512);
+        for dtype in [GgmlType::Q4K, GgmlType::Q6K] {
+            let data = random_quant_matrix(dtype, rows, cols, 5);
+            let m = QMatrix {
+                data: &data,
+                dtype,
+                rows,
+                cols,
+            };
+            let xs = data_n(n_tok * cols, 9);
+            g.run(|gi| {
+                let key = gi.resident_q(&m)?.expect("fits in VRAM");
+                let x = gi.stream.clone_htod(&xs)?;
+                let xq = gi.q8_input(n_tok * cols)?;
+                gi.quantize(&x.slice(..), &xq, n_tok * cols)?;
+                let mut y = gi.stream.alloc_zeros::<f32>(n_tok * rows)?;
+                let DevWeight::Quant { buf, fmt } = gi.dev(&key) else {
+                    panic!("quantized weight")
+                };
+                let kernels = &gi.qkernels[*fmt as usize];
+                let time = |f: &dyn Fn(&mut CudaViewMut<f32>) -> Result<(), DriverError>,
+                            y: &mut CudaSlice<f32>|
+                 -> Result<f64, DriverError> {
+                    f(&mut y.slice_mut(..))?;
+                    gi.stream.synchronize()?;
+                    let t = std::time::Instant::now();
+                    let runs = 10;
+                    for _ in 0..runs {
+                        f(&mut y.slice_mut(..))?;
+                    }
+                    gi.stream.synchronize()?;
+                    Ok(t.elapsed().as_secs_f64() * 1e3 / runs as f64)
+                };
+                let mmq = time(
+                    &|y| gi.launch_mmq((&kernels.mmq[3], 8, *fmt), buf, &xq, y, rows, cols, n_tok),
+                    &mut y,
+                )?;
+                eprintln!("{dtype:?} {rows}x{cols}, {n_tok} tokens: mmq8 {mmq:.2} ms");
+                if let Some(tc) = &kernels.tc {
+                    let ms = time(
+                        &|y| gi.launch_mmq_tc(tc, buf, &xq, y, rows, cols, n_tok),
+                        &mut y,
+                    )?;
+                    let tops = 2.0 * (rows * cols * n_tok) as f64 / ms / 1e9;
+                    eprintln!("  tensor cores {ms:.2} ms ({tops:.1} TOPS)");
+                }
+                gi.cache.remove(&key);
+                Ok(Some(()))
+            })
+            .expect("ran on GPU");
         }
     }
 
