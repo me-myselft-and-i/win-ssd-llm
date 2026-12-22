@@ -145,7 +145,8 @@ cargo build --release --features cuda
 | `SSD_LLM_CUDA_DEVICE=N[,N…]` | Use these GPUs, in this order, e.g. `1` or `1,0` (default: all, most free VRAM first) |
 | `SSD_LLM_CUDA_VRAM_MB=N[,N…]` | Limit each GPU's weight cache to N MiB, or give one number per GPU in the order above (default: free VRAM minus 1 GiB) |
 | `SSD_LLM_GPU_LAYERS=N` | Run at most the first N layers on the GPU (`--gpu-layers` overrides it) |
-| `SSD_LLM_TENSOR_CORES=0` | Don't use the tensor-core kernels (GPUs of compute capability 8.0 and later) for prompts of 64 tokens or more |
+| `SSD_LLM_TENSOR_CORES=0` | Don't use the tensor-core kernels (GPUs of compute capability 8.0 and later) for prompts: neither the matrix products of 64 tokens or more nor attention |
+| `SSD_LLM_TC_ATTENTION=0` | Compute a prompt's attention with the float kernels instead of on the tensor cores, keeping them for the matrix products |
 | `SSD_LLM_GPU_BATCH=N` | Batches of at least N tokens (default 32) run the CPU layers' projections on the GPU, copying their weights per call; `0` turns this off |
 | `SSD_LLM_HOT_EXPERTS=auto\|N` | Qwen3-Next MoE models: keep up to N often-used experts per layer in VRAM (`auto`: as many as fit). Off by default and with `0`; see below |
 
@@ -161,7 +162,7 @@ ssd-llm chat models/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf
 
 - The prompt is wrapped in the ChatML template unless it already contains `<|im_start|>`. `chat` keeps the conversation state between turns, so earlier turns are not reprocessed.
 - The model is 80B parameters with 3B active per token (512 experts, 10 used per token). Only the experts a token selects are read, straight from the memory-mapped files. Run it from an SSD, and with enough RAM for the OS to keep the files cached (about 48 GB for Q4_K_M) if you want speed after the first few tokens.
-- With the CUDA backend, the attention and DeltaNet projections, dense feed-forwards and the output head run on the GPU when their weights are Q4_0, Q8_0, Q4_K, Q5_K or Q6_K; so does the shared expert of each MoE layer on the GPU. The routed experts, the recurrent state updates and attention itself stay on the CPU. With `SSD_LLM_HOT_EXPERTS=auto`, the experts the router picks most often are kept in VRAM and computed on the GPU while the CPU computes the others; it is off by default because on an 8 GB GPU with a 16-thread CPU it doesn't change the speed. Layers get the GPU in order, as many as fit in VRAM or the `--gpu-layers` limit allows, and the split is printed when the model loads. Q4_K and Q6_K weights use AVX2 kernels on the CPU when it has AVX2 and FMA. `--memory-budget` and the layer cache don't apply.
+- With the CUDA backend, the attention and DeltaNet projections, dense feed-forwards and the output head run on the GPU when their weights are Q4_0, Q8_0, Q4_K, Q5_K or Q6_K; so does the shared expert of each MoE layer on the GPU. The routed experts and the recurrent state updates stay on the CPU, and so does attention, except a prompt's: from 32 tokens it runs on the GPU for every layer, heads of 64, 128 or 256. With `SSD_LLM_HOT_EXPERTS=auto`, the experts the router picks most often are kept in VRAM and computed on the GPU while the CPU computes the others; it is off by default because on an 8 GB GPU with a 16-thread CPU it doesn't change the speed. Layers get the GPU in order, as many as fit in VRAM or the `--gpu-layers` limit allows, and the split is printed when the model loads. Q4_K and Q6_K weights use AVX2 kernels on the CPU when it has AVX2 and FMA. `--memory-budget` and the layer cache don't apply.
 - `serve` answers `/api/generate`, `/api/chat` and `/v1/chat/completions` with the ChatML template. It keeps the model state after recent prompts and replies (up to 2 GiB), so when a chat client resends the conversation with a new message, only the new part is processed. The recurrent layers can't be rewound, so this works when the earlier messages are unchanged; editing an older message processes the conversation again. Requests that run the model take turns; the others (`/api/tags`, `/api/ps`, `/health`, ...) are answered right away.
 - Not supported yet for this architecture: embeddings, speculative decoding, LoRA and grammars.
 
@@ -254,8 +255,17 @@ ssd-llm run Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompt "Write a Python functio
 - Supported: the normed embeddings, pre- and post-norms around attention and the feed-forward, per-head query/key norms, three sliding-window layers (window 2048, RoPE) to one full layer (no RoPE), the sigmoid gate on the attention output, the logit scale and soft cap, and the `inkling2` tokenizer (GPT-4o's split, words that are tokens taken whole; prompts start with `<bos>` as in llama.cpp). Follows llama.cpp's `src/models/muse-glimmer.cpp`.
 - The model thinks in a message to itself before it answers: a reply looks like ` to=self<|message|>…<|eom|><|start|>assistant to=user<|message|>answer`, and the headers are printed as they are. A reply ends at `<|eot|>`. In a chat, earlier replies keep only their answer.
 - Not supported: image and video input, tools, the DFlash draft model.
-- Checked against llama.cpp b13550 on Muse Glimmer 1.5 Q4_K: the same token ids for 10 sample texts (code, numbers, several scripts, special tokens). At temperature 0, one of three replies is the same as llama.cpp's; the other two part after about 230 characters, each where the two best tokens are nearly tied (47.6% against 45.5%, and 28.3% against 26.0%).
-- Speed on an RTX 5070 Laptop (8 GB) with an i9-14900HX and 96 GB of RAM: 21 of 52 layers stay on the GPU; 51–57 tok/s prefill on a 1413-token prompt and 4.5–4.9 tok/s generation (llama.cpp b13550 on the same machine: 105 and 4.4).
+- Checked against llama.cpp b13550 on Muse Glimmer 1.5 Q4_K: the same token ids for 10 sample texts (code, numbers, several scripts, special tokens). At temperature 0, one of three replies follows llama.cpp's as far as it did on the CPU; the other two part after 175 and 94 characters, at other wordings of the model's reasoning that look like near-ties. On the CPU they parted after 230 and 269 characters, where the two best tokens were nearly tied (47.6% against 45.5%, and 28.3% against 26.0%). The GPU sums the norms in another order, so an int8 input now and then rounds the other way.
+- Speed on an RTX 5070 Laptop (8 GB) with an i9-14900HX and 96 GB of RAM, against llama.cpp b13550 in alternating runs on the same machine. `SSD_LLM_CUDA_VRAM_MB=4500` keeps Windows from paging VRAM out when other programs use the GPU. With it, 15 of 52 layers stay on the GPU (20 without it); it changes speed very little.
+
+  | | ssd-llm | llama.cpp |
+  |---|---|---|
+  | Prefill, 1413-token prompt | 199–236 tok/s | 209–253 tok/s |
+  | Prefill, 4967-token prompt | 247–258 tok/s | 260–269 tok/s |
+  | Generation after the 1413-token prompt | 3.3–3.7 tok/s | 2.9–4.0 tok/s |
+  | Generation after the 4967-token prompt | 2.8–3.3 tok/s | 3.7–3.9 tok/s |
+
+  Generation is limited by RAM bandwidth: the CPU layers' weights are read once per token, so 8 threads are as fast as 16. The generation figures were measured before split-position attention (see the changelog), which made generation after the 4967-token prompt 14% faster in a later A/B.
 
 ## Quick Start
 

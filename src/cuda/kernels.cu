@@ -1498,3 +1498,433 @@ extern "C" __global__ void softcap(float* __restrict__ x, float cap, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }
+
+// ---------------------------------------------------------------------------
+// Causal attention for a prompt's tokens. A block of 8 warps takes 8 * RW
+// query rows: apb heads that share a KV head, for 8 * RW / apb consecutive
+// tokens (row r is token r / apb, head r % apb), so each key is loaded once
+// for all of them. Warp w owns rows RW*w .. RW*w + RW - 1. Keys come PA_TILE
+// at a time into shared memory, where lane j computes key j's scores for the
+// warp's rows; the softmax is kept online per row (a running maximum and
+// sum, as in flash attention), and each lane accumulates HD / 32 dimensions
+// of each row's output from V, which the block's warps read together.
+// q: n x n_head * HD (scaled here by scale); K, V: rows of n_head_kv * HD.
+// Token t sits at row q0 + t of K and V and sees rows max(0, q0 + t + 1 -
+// window) ..= q0 + t (window 0: all of them). out: n x n_head * HD.
+// ---------------------------------------------------------------------------
+#define PA_TILE 32
+#define PA_THREADS 256
+
+template <int HD, int RW>
+__device__ __forceinline__ void attn_prefill_t(const float* __restrict__ q,
+                                               const float* __restrict__ K,
+                                               const float* __restrict__ V,
+                                               float* __restrict__ out, int n, int n_head,
+                                               int n_head_kv, int q0, int window, float scale,
+                                               int apb) {
+    const int R = 8 * RW;
+    // Rows padded by 4 floats: lane j reads row j 16 bytes at a time, and
+    // the 8 lanes of each quarter-warp then fall in different banks.
+    const int LD = HD + 4;
+    const int NV = HD / 32;
+    __shared__ __align__(16) float qs[R * LD];
+    __shared__ __align__(16) float kt[PA_TILE * LD];
+    const float neg_inf = __int_as_float(0xff800000);
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int tq = R / apb;
+    int t0 = blockIdx.x * tq;
+    int h0 = blockIdx.y * apb;
+    int kvh = h0 / (n_head / n_head_kv);
+    size_t q_dim = (size_t)n_head * HD, kv_dim = (size_t)n_head_kv * HD;
+    const float* kb = K + (size_t)kvh * HD;
+    const float* vb = V + (size_t)kvh * HD + lane;
+    // Rows past the last token repeat it; their results are not stored.
+    for (int i = threadIdx.x; i < R * (HD / 4); i += PA_THREADS) {
+        int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
+        int t = min(t0 + r / apb, n - 1);
+        float4 v = *reinterpret_cast<const float4*>(q + (size_t)t * q_dim +
+                                                    (size_t)(h0 + r % apb) * HD + d);
+        v.x *= scale;
+        v.y *= scale;
+        v.z *= scale;
+        v.w *= scale;
+        *reinterpret_cast<float4*>(qs + r * LD + d) = v;
+    }
+    int p[RW], lo[RW];
+    float m[RW], l[RW], acc[RW][NV];
+    #pragma unroll
+    for (int r = 0; r < RW; r++) {
+        p[r] = q0 + min(t0 + (warp * RW + r) / apb, n - 1);
+        lo[r] = window > 0 ? max(0, p[r] + 1 - window) : 0;
+        m[r] = neg_inf;
+        l[r] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < NV; i++) acc[r][i] = 0.0f;
+    }
+    // The keys any row of the block sees.
+    int plast = q0 + min(t0 + tq, n) - 1;
+    int pfirst = q0 + t0;
+    int lofirst = window > 0 ? max(0, pfirst + 1 - window) : 0;
+    for (int j0 = lofirst & ~(PA_TILE - 1); j0 <= plast; j0 += PA_TILE) {
+        __syncthreads();  // the previous tile is used up; qs is written
+        for (int i = threadIdx.x; i < PA_TILE * (HD / 4); i += PA_THREADS) {
+            int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
+            int j = j0 + r;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (j <= plast) v = *reinterpret_cast<const float4*>(kb + (size_t)j * kv_dim + d);
+            *reinterpret_cast<float4*>(kt + r * LD + d) = v;
+        }
+        __syncthreads();
+        float s[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; r++) s[r] = 0.0f;
+        const float* kr = kt + lane * LD;
+        const float* qw = qs + warp * RW * LD;
+        #pragma unroll 8
+        for (int d = 0; d < HD; d += 4) {
+            float4 k4 = *reinterpret_cast<const float4*>(kr + d);
+            #pragma unroll
+            for (int r = 0; r < RW; r++) {
+                float4 q4 = *reinterpret_cast<const float4*>(qw + r * LD + d);
+                s[r] = fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, fmaf(q4.w, k4.w, s[r]))));
+            }
+        }
+        int j = j0 + lane;
+        float pr[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; r++) {
+            bool sees = j >= lo[r] && j <= p[r];
+            float sv = sees ? s[r] : neg_inf;
+            float mn = fmaxf(m[r], warp_max(sv));
+            // A row may see none of a tile's keys yet (m and mn both -inf).
+            float corr = m[r] == neg_inf ? 0.0f : expf(m[r] - mn);
+            pr[r] = sees ? expf(sv - mn) : 0.0f;
+            l[r] = l[r] * corr + warp_allsum(pr[r]);
+            m[r] = mn;
+            #pragma unroll
+            for (int i = 0; i < NV; i++) acc[r][i] *= corr;
+        }
+        int kn = min(PA_TILE, plast + 1 - j0);
+        for (int k = 0; k < kn; k++) {
+            const float* vr = vb + (size_t)(j0 + k) * kv_dim;
+            float vv[NV];
+            #pragma unroll
+            for (int i = 0; i < NV; i++) vv[i] = vr[32 * i];
+            #pragma unroll
+            for (int r = 0; r < RW; r++) {
+                float pk = __shfl_sync(0xffffffffu, pr[r], k);
+                #pragma unroll
+                for (int i = 0; i < NV; i++) acc[r][i] = fmaf(pk, vv[i], acc[r][i]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RW; r++) {
+        int row = warp * RW + r;
+        int t = t0 + row / apb;
+        if (t >= n) continue;
+        float inv = 1.0f / l[r];
+        float* o = out + (size_t)t * q_dim + (size_t)(h0 + row % apb) * HD + lane;
+        #pragma unroll
+        for (int i = 0; i < NV; i++) o[32 * i] = acc[r][i] * inv;
+    }
+}
+
+// attn_prefill_HD: attn_prefill_t for heads of HD with RW rows per warp, as
+// many as shared memory holds (PrefillKernel on the host).
+#define ATTN_PREFILL(HD, RW)                                                              \
+    extern "C" __global__ void __launch_bounds__(PA_THREADS)                              \
+        attn_prefill_##HD(const float* __restrict__ q, const float* __restrict__ K,       \
+                          const float* __restrict__ V, float* __restrict__ out, int n,    \
+                          int n_head, int n_head_kv, int q0, int window, float scale,     \
+                          int apb) {                                                      \
+        attn_prefill_t<HD, RW>(q, K, V, out, n, n_head, n_head_kv, q0, window, scale, apb); \
+    }
+
+ATTN_PREFILL(64, 4)
+ATTN_PREFILL(128, 4)
+ATTN_PREFILL(256, 1)
+
+// ---------------------------------------------------------------------------
+// The same attention on tensor cores (compute capability 8.0 and up), as
+// flash attention 2 computes it: q·kᵀ and p·v by mma.sync m16n8k16 with half
+// inputs and float sums. A block of TA_WARPS warps takes 16 query rows a
+// warp, laid out as in attn_prefill_t (row r: token r / apb, head r % apb).
+// Each tile of TA_KT keys goes to shared memory as halves, the keys row by
+// row and the values transposed (dimension by dimension), so that every
+// fragment is one 32-bit load. A warp keeps its rows' query fragments, the
+// scores of the tile and its output in registers: thread lane holds rows
+// lane / 4 and lane / 4 + 8 of the warp, columns 2 * (lane % 4) + {0, 1}
+// (+ 8 * i) (PTX ISA, "Matrix fragments for mma.m16n8k16"). The scores'
+// fragments are the probabilities' fragments as the next mma's A operand.
+// The softmax runs in base 2: q is scaled by scale * log2(e).
+// ---------------------------------------------------------------------------
+#define TA_KT 64
+#define TA_WARPS 4
+
+__device__ __forceinline__ unsigned short float_to_half(float f) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+// Two floats as a half2 (lo in the low 16 bits), rounded to nearest.
+__device__ __forceinline__ unsigned pack_half2(float lo, float hi) {
+#if __CUDA_ARCH__ >= 800
+    unsigned r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+#else
+    return (unsigned)float_to_half(lo) | ((unsigned)float_to_half(hi) << 16);
+#endif
+}
+
+// c += a · b, m16n8k16, half inputs, float sums.
+__device__ __forceinline__ void mma_f16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+
+}
+
+template <int HD>
+__device__ __forceinline__ void attn_prefill_tc_t(const float* __restrict__ q,
+                                                  const float* __restrict__ K,
+                                                  const float* __restrict__ V,
+                                                  float* __restrict__ out, int n, int n_head,
+                                                  int n_head_kv, int q0, int window,
+                                                  float scale, int apb) {
+    const int R = 16 * TA_WARPS;
+    const int NT = TA_KT / 8;  // score tiles of 8 keys
+    const int ND = HD / 8;     // output tiles of 8 dimensions
+    // Rows padded by 8 halves (16 bytes): the 8 row groups of a fragment
+    // load then fall 4 banks apart, and the 4 columns in between.
+    const int KLD = HD + 8;
+    const int VLD = TA_KT + 8;
+    __shared__ __align__(16) unsigned short ks[TA_KT * KLD];
+    __shared__ __align__(16) unsigned short vt[HD * VLD];
+    const float neg_inf = __int_as_float(0xff800000);
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int g = lane >> 2, c2 = (lane & 3) * 2;
+    int tq = R / apb;
+    int t0 = blockIdx.x * tq;
+    int h0 = blockIdx.y * apb;
+    int kvh = h0 / (n_head / n_head_kv);
+    size_t q_dim = (size_t)n_head * HD, kv_dim = (size_t)n_head_kv * HD;
+    const float* kb = K + (size_t)kvh * HD;
+    const float* vb = V + (size_t)kvh * HD;
+
+    // This thread's two rows (rows past the last token repeat it; their
+    // results are not stored).
+    int row[2], tok[2], p[2], lo[2];
+    #pragma unroll
+    for (int i = 0; i < 2; i++) {
+        row[i] = warp * 16 + g + 8 * i;
+        tok[i] = t0 + row[i] / apb;
+        p[i] = q0 + min(tok[i], n - 1);
+        lo[i] = window > 0 ? max(0, p[i] + 1 - window) : 0;
+    }
+    const float qscale = scale * 1.4426950408889634f;
+    unsigned qf[HD / 16][4];
+    {
+        const float* qr[2];
+        #pragma unroll
+        for (int i = 0; i < 2; i++)
+            qr[i] = q + (size_t)min(tok[i], n - 1) * q_dim + (size_t)(h0 + row[i] % apb) * HD;
+        #pragma unroll
+        for (int kk = 0; kk < HD / 16; kk++) {
+            #pragma unroll
+            for (int f = 0; f < 4; f++) {
+                // a0: row g, a1: row g + 8, a2/a3: the same 8 columns on.
+                const float2 v =
+                    *reinterpret_cast<const float2*>(qr[f & 1] + kk * 16 + c2 + 8 * (f >> 1));
+                qf[kk][f] = pack_half2(v.x * qscale, v.y * qscale);
+            }
+        }
+    }
+    float m[2] = {neg_inf, neg_inf}, l[2] = {0.0f, 0.0f};
+    float o[ND][4];
+    #pragma unroll
+    for (int d = 0; d < ND; d++)
+        #pragma unroll
+        for (int e = 0; e < 4; e++) o[d][e] = 0.0f;
+
+    // The keys any row of the block sees, and those of this warp.
+    int plast = q0 + min(t0 + tq, n) - 1;
+    int pfirst = q0 + min(t0, n - 1);
+    int lofirst = window > 0 ? max(0, pfirst + 1 - window) : 0;
+    int wfirst = q0 + min(t0 + (warp * 16) / apb, n - 1);
+    int wlast = q0 + min(t0 + (warp * 16 + 15) / apb, n - 1);
+    int wlo = window > 0 ? max(0, wfirst + 1 - window) : 0;
+    for (int j0 = lofirst & ~(TA_KT - 1); j0 <= plast; j0 += TA_KT) {
+        __syncthreads();  // the previous tile is used up
+        for (int i = threadIdx.x; i < TA_KT * (HD / 4); i += 32 * TA_WARPS) {
+            int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
+            int j = j0 + r;
+            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 vv = kv;
+            if (j <= plast) {
+                kv = *reinterpret_cast<const float4*>(kb + (size_t)j * kv_dim + d);
+                vv = *reinterpret_cast<const float4*>(vb + (size_t)j * kv_dim + d);
+            }
+            *reinterpret_cast<uint2*>(ks + r * KLD + d) =
+                make_uint2(pack_half2(kv.x, kv.y), pack_half2(kv.z, kv.w));
+            vt[(d + 0) * VLD + r] = float_to_half(vv.x);
+            vt[(d + 1) * VLD + r] = float_to_half(vv.y);
+            vt[(d + 2) * VLD + r] = float_to_half(vv.z);
+            vt[(d + 3) * VLD + r] = float_to_half(vv.w);
+        }
+        __syncthreads();
+        // A tile none of this warp's rows sees.
+        if (j0 > wlast || j0 + TA_KT <= wlo) continue;
+
+        float s[NT][4];
+        #pragma unroll
+        for (int t = 0; t < NT; t++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) s[t][e] = 0.0f;
+        #pragma unroll
+        for (int kk = 0; kk < HD / 16; kk++) {
+            #pragma unroll
+            for (int t = 0; t < NT; t++) {
+                const unsigned short* kr = ks + (t * 8 + g) * KLD + kk * 16 + c2;
+                mma_f16(s[t], qf[kk], *reinterpret_cast<const unsigned*>(kr),
+                        *reinterpret_cast<const unsigned*>(kr + 8));
+            }
+        }
+        // Mask, then the online softmax of each of the two rows; the four
+        // threads of a row (lanes 4g .. 4g + 3) share its maximum.
+        float mx[2] = {neg_inf, neg_inf};
+        #pragma unroll
+        for (int t = 0; t < NT; t++) {
+            #pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int i = e >> 1;
+                int j = j0 + t * 8 + c2 + (e & 1);
+                if (j < lo[i] || j > p[i]) s[t][e] = neg_inf;
+                mx[i] = fmaxf(mx[i], s[t][e]);
+            }
+        }
+        float corr[2], mn[2];
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+            mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+            mn[i] = fmaxf(m[i], mx[i]);
+            // A row may see none of the keys so far (m and mn both -inf).
+            corr[i] = m[i] == neg_inf ? 0.0f : exp2f(m[i] - mn[i]);
+            m[i] = mn[i];
+            l[i] *= corr[i];
+        }
+        #pragma unroll
+        for (int t = 0; t < NT; t++) {
+            #pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int i = e >> 1;
+                float pe = s[t][e] == neg_inf ? 0.0f : exp2f(s[t][e] - mn[i]);
+                s[t][e] = pe;
+                l[i] += pe;
+            }
+        }
+        #pragma unroll
+        for (int d = 0; d < ND; d++) {
+            o[d][0] *= corr[0];
+            o[d][1] *= corr[0];
+            o[d][2] *= corr[1];
+            o[d][3] *= corr[1];
+        }
+        // o += p · v, 16 keys at a time.
+        #pragma unroll
+        for (int kk = 0; kk < TA_KT / 16; kk++) {
+            unsigned a[4] = {
+                pack_half2(s[2 * kk][0], s[2 * kk][1]),
+                pack_half2(s[2 * kk][2], s[2 * kk][3]),
+                pack_half2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                pack_half2(s[2 * kk + 1][2], s[2 * kk + 1][3]),
+            };
+            #pragma unroll
+            for (int d = 0; d < ND; d++) {
+                const unsigned short* vr = vt + (d * 8 + g) * VLD + kk * 16 + c2;
+                mma_f16(o[d], a, *reinterpret_cast<const unsigned*>(vr),
+                        *reinterpret_cast<const unsigned*>(vr + 8));
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; i++) {
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+        if (tok[i] >= n) continue;
+        float inv = 1.0f / l[i];
+        float* orow = out + (size_t)tok[i] * q_dim + (size_t)(h0 + row[i] % apb) * HD + c2;
+        #pragma unroll
+        for (int d = 0; d < ND; d++)
+            *reinterpret_cast<float2*>(orow + d * 8) =
+                make_float2(o[d][2 * i] * inv, o[d][2 * i + 1] * inv);
+    }
+}
+
+#define ATTN_PREFILL_TC(HD)                                                               \
+    extern "C" __global__ void __launch_bounds__(32 * TA_WARPS)                           \
+        attn_prefill_tc_##HD(const float* __restrict__ q, const float* __restrict__ K,    \
+                             const float* __restrict__ V, float* __restrict__ out, int n, \
+                             int n_head, int n_head_kv, int q0, int window, float scale,  \
+                             int apb) {                                                   \
+        attn_prefill_tc_t<HD>(q, K, V, out, n, n_head, n_head_kv, q0, window, scale, apb); \
+    }
+
+ATTN_PREFILL_TC(64)
+ATTN_PREFILL_TC(128)
+
+// ---- A whole prompt layer on the GPU (Muse Glimmer) -------------------------
+
+// For each of the n tokens (blockIdx.y) and `heads` heads of hd (8 per block,
+// a warp each): y[t, h] = x[t, h], RMS-normed with w (if given) and rotated
+// by RoPE on adjacent pairs (if `rope` is given: n rows of n_rot (cos, sin)
+// pairs, for the first n_rot pairs of each head). Rows of x are x_stride
+// floats apart, rows of y y_stride: so the queries, keys and values can be
+// taken out of one fused projection and the keys and values written straight
+// into the cache rows. As the CPU computes it: x * (inv * w), then the pair.
+extern "C" __global__ void head_norm_rope(const float* __restrict__ x, int x_stride,
+                                          float* __restrict__ y, int y_stride, int heads,
+                                          int hd, const float* __restrict__ w, float eps,
+                                          const float* __restrict__ rope, int n_rot, int n) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int h = blockIdx.x * 8 + warp, t = blockIdx.y;
+    if (h >= heads || t >= n) return;
+    const float* xr = x + (size_t)t * x_stride + (size_t)h * hd;
+    float* yr = y + (size_t)t * y_stride + (size_t)h * hd;
+    float inv = 1.0f;
+    if (w) {
+        float ss = 0.0f;
+        for (int i = lane; i < hd; i += 32) ss += xr[i] * xr[i];
+        ss = warp_allsum(ss);
+        inv = 1.0f / sqrtf(ss / (float)hd + eps);
+    }
+    for (int p = lane; p < (hd >> 1); p += 32) {
+        float a = xr[2 * p], b = xr[2 * p + 1];
+        if (w) {
+            a *= inv * w[2 * p];
+            b *= inv * w[2 * p + 1];
+        }
+        if (rope && p < n_rot) {
+            const float* cs = rope + ((size_t)t * n_rot + p) * 2;
+            float c = cs[0], s = cs[1];
+            float a2 = a * c - b * s, b2 = a * s + b * c;
+            a = a2;
+            b = b2;
+        }
+        yr[2 * p] = a;
+        yr[2 * p + 1] = b;
+    }
+}
+
+// In place: a *= sigmoid(g) over n elements.
+extern "C" __global__ void sigmoid_mul(float* __restrict__ a, const float* __restrict__ g, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] *= 1.0f / (1.0f + expf(-g[i]));
+}

@@ -244,6 +244,57 @@ pub fn gpu_for_batch(ms: &[QMatrix], n_tok: usize) -> GpuSlot {
     CudaGpu::all().first()
 }
 
+/// The GPU for the causal attention of a prompt of `n_tok` tokens
+/// ([`CudaGpu::attention_prefill`]): the first one, for batches as large as
+/// [`gpu_for_batch`] takes.
+pub fn gpu_for_attention(n_tok: usize) -> GpuSlot {
+    if !gpu_batch_min().is_some_and(|min| n_tok >= min) {
+        return None;
+    }
+    CudaGpu::all().first()
+}
+
+/// The shape of a prompt's causal attention on the GPU
+/// ([`CudaGpu::attention_prefill`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillAttn {
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    /// A multiple of 32, at most 256.
+    pub head_dim: usize,
+    /// The row of K and V the first query token sits at.
+    pub q0: usize,
+    /// How many positions a query sees, itself included; 0 for all of them.
+    pub window: usize,
+    pub scale: f32,
+}
+
+/// One Muse Glimmer layer for [`CudaGpu::muse_layer`]: gated attention and
+/// a SwiGLU feed-forward, each between an input norm and a post-norm.
+#[derive(Clone, Copy, Debug)]
+pub struct MuseLayer<'a, 'w> {
+    pub attn_norm: &'w [f32],
+    /// The query, key and value projections (one fused matrix of q_dim + 2
+    /// kv_dim rows, or three), then the attention gate's (q_dim rows).
+    pub proj: &'w [QMatrix<'a>],
+    pub q_norm: &'w [f32],
+    pub k_norm: &'w [f32],
+    pub wo: QMatrix<'a>,
+    pub attn_post_norm: &'w [f32],
+    pub ffn_norm: &'w [f32],
+    /// Gate, up and down.
+    pub ffn: [QMatrix<'a>; 3],
+    pub ffn_post_norm: &'w [f32],
+    /// The heads, the cache row of the first token and the window.
+    pub attn: PrefillAttn,
+    pub eps: f32,
+    /// Of the two post-norms.
+    pub post_eps: f32,
+    /// Whether the matrices are kept in VRAM; else they are uploaded for
+    /// the call.
+    pub resident: bool,
+}
+
 /// The fewest tokens of a batch for [`gpu_for_batch`]; `None` if it is off
 /// (`SSD_LLM_GPU_BATCH=0`, or `--gpu-layers 0`).
 pub fn gpu_batch_min() -> Option<usize> {
@@ -257,18 +308,18 @@ pub fn gpu_batch_min() -> Option<usize> {
     Some(min).filter(|&m| m > 0 && gpu_layer_limit() != Some(0))
 }
 
-/// VRAM a large batch needs beside the weight cache to run the projections
-/// of a layer kept on the CPU (see [`gpu_for_batch`]), whose matrices are
-/// `ms`: its three largest matrices (the feed-forward, uploaded together),
-/// the activations of up to 256 tokens, and a margin for the desktop's own
-/// use of the GPU.
+/// VRAM a large batch needs beside the weight cache to run a layer kept on
+/// the CPU (see [`gpu_for_batch`]), whose matrices are `ms`: all of them
+/// (a whole Muse Glimmer layer runs in one call, [`CudaGpu::muse_layer`]),
+/// the activations of 512 tokens, the residual of a 2048-token prompt
+/// chunk, and a margin for the desktop's own use of the GPU.
 pub fn batch_room(ms: &[QMatrix]) -> usize {
-    let mut sizes: Vec<usize> = ms.iter().map(|m| m.data.len()).collect();
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let weights: usize = ms.iter().map(|m| m.data.len()).sum();
     let rows = ms.iter().map(|m| m.rows.max(m.cols)).max().unwrap_or(0);
+    let n_embd = ms.iter().map(|m| m.rows.min(m.cols)).max().unwrap_or(0);
     // gate and up outputs, their int8 copy, the input and the output.
-    let activations = 256 * 4 * 4 * rows;
-    sizes.iter().take(3).sum::<usize>() + activations + (128 << 20)
+    let activations = 512 * 4 * 4 * rows + 2048 * 4 * n_embd;
+    weights + activations + (128 << 20)
 }
 
 /// Matrices smaller than this many elements stay on the CPU.
@@ -376,6 +427,30 @@ mod stub {
             false
         }
         pub fn keep_free(&self, _: usize) {}
+        pub fn attention_prefill(
+            &self,
+            _: &[f32],
+            _: &[f32],
+            _: &[f32],
+            _: usize,
+            _: &super::PrefillAttn,
+        ) -> Option<Vec<f32>> {
+            None
+        }
+        pub fn muse_layer(
+            &self,
+            _: &super::MuseLayer,
+            _: Option<&[f32]>,
+            _: usize,
+            _: (&[f32], &[f32]),
+            _: Option<&[f32]>,
+        ) -> Option<(Vec<f32>, Vec<f32>)> {
+            None
+        }
+        pub fn take_residual(&self, _: std::ops::Range<usize>, _: usize) -> Option<Vec<f32>> {
+            None
+        }
+        pub fn drop_residual(&self) {}
         pub fn project_q(
             &self,
             _: &[super::QMatrix],

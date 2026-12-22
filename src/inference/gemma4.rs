@@ -22,8 +22,8 @@
 use crate::cuda::{CudaGpu, GpuSlot};
 use crate::inference::qmatmul::{project_cpu, QMat};
 use crate::inference::qwen3next::{
-    gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax, take2, LayerState,
-    State, PREFILL_CHUNK,
+    attention_gpu, gpu_prefix, place_output, print_gpu_split, project, rms_norm, softmax, take2,
+    LayerState, State, PREFILL_CHUNK,
 };
 use crate::metal::compute::dot_f32_lanes as dot;
 use crate::model::dequant::{dequantize, dequantize_into};
@@ -775,44 +775,44 @@ impl<'a> Gemma4<'a> {
         // scores: the queries and keys are already normed.
         let group = n_head / n_head_kv;
         let span = window.unwrap_or(pos + n).min(pos + n);
-        let mut out = vec![0.0; n * q_dim];
-        let work = n * n_head * span * hd * 2;
-        par_rows_by(&mut out, hd, work, |first, o| {
-            let mut scores = Vec::new();
-            for (i, o) in o.chunks_exact_mut(hd).enumerate() {
-                let (t, head) = ((first + i) / n_head, (first + i) % n_head);
-                let kv = (head / group) * hd;
-                let q = &q[t * q_dim + head * hd..][..hd];
-                let p = pos + t;
-                let lo = window.map_or(0, |w| (p + 1).saturating_sub(w));
-                scores.clear();
-                scores.extend((lo..=p).map(|s| dot(q, &k_cache[s * kv_dim + kv..][..hd])));
-                softmax(&mut scores);
-                o.fill(0.0);
-                for (s, &w) in (lo..=p).zip(&scores) {
-                    for (o, &v) in o.iter_mut().zip(&v_cache[s * kv_dim + kv..][..hd]) {
-                        *o += w * v;
+        let shape = (n_head, n_head_kv, hd);
+        let gpu_out = attention_gpu(&q, k_cache, v_cache, n, pos, shape, window, 1.0);
+        let on_gpu = gpu_out.is_some();
+        let mut out = gpu_out.unwrap_or_else(|| vec![0.0; n * q_dim]);
+        if !on_gpu {
+            let work = n * n_head * span * hd * 2;
+            par_rows_by(&mut out, hd, work, |first, o| {
+                let mut scores = Vec::new();
+                for (i, o) in o.chunks_exact_mut(hd).enumerate() {
+                    let (t, head) = ((first + i) / n_head, (first + i) % n_head);
+                    let kv = (head / group) * hd;
+                    let q = &q[t * q_dim + head * hd..][..hd];
+                    let p = pos + t;
+                    let lo = window.map_or(0, |w| (p + 1).saturating_sub(w));
+                    scores.clear();
+                    scores.extend((lo..=p).map(|s| dot(q, &k_cache[s * kv_dim + kv..][..hd])));
+                    softmax(&mut scores);
+                    o.fill(0.0);
+                    for (s, &w) in (lo..=p).zip(&scores) {
+                        for (o, &v) in o.iter_mut().zip(&v_cache[s * kv_dim + kv..][..hd]) {
+                            *o += w * v;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         Ok(project(l.gpu, &[l.wo], &out, n)?.remove(0))
     }
 }
 
 /// RMS-normed copies of the rows of `x` (rows of `e`).
 fn normed(x: &[f32], w: &[f32], e: usize, eps: f32) -> Vec<f32> {
-    let mut h = x.to_vec();
-    h.chunks_exact_mut(e).for_each(|h| rms_norm(h, w, eps));
-    h
+    super::glm4::normed(x, w, e, eps)
 }
 
 /// Norm each row of `y` and add it to the residual `x`.
 fn add_normed(x: &mut [f32], y: &mut [f32], w: &[f32], e: usize, eps: f32) {
-    for (x, y) in x.chunks_exact_mut(e).zip(y.chunks_exact_mut(e)) {
-        rms_norm(y, w, eps);
-        x.iter_mut().zip(y.iter()).for_each(|(x, y)| *x += y);
-    }
+    super::glm4::add_normed(x, y, Some(w), e, eps);
 }
 
 fn rms_norm_plain(x: &mut [f32], eps: f32) {

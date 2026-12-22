@@ -123,6 +123,22 @@ pub fn dots_f32(row: &[f32], xs: &[f32], out: &mut [f32]) {
     }
 }
 
+/// For each of the `ws.len()` rows of `out` (each as long as `v`, one
+/// after another): row g += ws[g] · v. Attention's weighted sum of values.
+pub fn add_scaled_rows(out: &mut [f32], ws: &[f32], v: &[f32]) {
+    let n = v.len();
+    assert!(out.len() >= n * ws.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && n > 0 {
+        // SAFETY: AVX2/FMA are present and `out` holds ws.len() × n.
+        unsafe { avx2::add_scaled_rows(out, ws, v) };
+        return;
+    }
+    for (o, &w) in out.chunks_exact_mut(n).zip(ws) {
+        o.iter_mut().zip(v).for_each(|(o, &v)| *o += w * v);
+    }
+}
+
 fn has_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -206,6 +222,31 @@ mod avx2 {
             *o = hsum(_mm256_add_ps(p, q)) + tail.map(|(a, x)| a * x).sum::<f32>();
         }
         out
+    }
+
+    /// [`super::add_scaled_rows`].
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be available; `out` holds ws.len() × v.len().
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn add_scaled_rows(out: &mut [f32], ws: &[f32], v: &[f32]) {
+        let n = v.len();
+        let wide = n / 8 * 8;
+        for (g, &w) in ws.iter().enumerate() {
+            let o = &mut out[g * n..][..n];
+            let wv = _mm256_set1_ps(w);
+            for i in (0..wide).step_by(8) {
+                // SAFETY: i + 8 <= wide <= n for both rows.
+                unsafe {
+                    let p = o.as_mut_ptr().add(i);
+                    let x = _mm256_loadu_ps(v.as_ptr().add(i));
+                    _mm256_storeu_ps(p, _mm256_fmadd_ps(wv, x, _mm256_loadu_ps(p)));
+                }
+            }
+            for (o, &x) in o[wide..].iter_mut().zip(&v[wide..]) {
+                *o += w * x;
+            }
+        }
     }
 
     /// 8 bytes at `p` as 8 i32 lanes.
@@ -450,6 +491,24 @@ mod tests {
                 for (t, got) in out.iter().enumerate() {
                     let want: f32 = row.iter().zip(&xs[t * n..]).map(|(a, b)| a * b).sum();
                     assert!((got - want).abs() < 1e-3, "{n} {t}: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_add_scaled_rows_matches_plain_loop() {
+        for n in [1usize, 7, 8, 128, 133] {
+            for count in [0usize, 1, 16] {
+                let f = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 64.0;
+                let v: Vec<f32> = (0..n).map(f).collect();
+                let ws: Vec<f32> = (0..count).map(|i| f(i * 11 + 5)).collect();
+                let start: Vec<f32> = (0..n * count).map(|i| f(i * 7 + 3)).collect();
+                let mut got = start.clone();
+                add_scaled_rows(&mut got, &ws, &v);
+                for (i, (g, s)) in got.iter().zip(&start).enumerate() {
+                    let want = s + ws[i / n] * v[i % n];
+                    assert!((g - want).abs() < 1e-6, "{n} {i}: {g} vs {want}");
                 }
             }
         }

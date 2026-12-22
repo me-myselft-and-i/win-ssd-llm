@@ -66,7 +66,7 @@ pub fn supports_arch(arch: &str) -> bool {
 }
 
 /// Prompt tokens processed together by `prefill`; bounds its memory use.
-pub(super) const PREFILL_CHUNK: usize = 512;
+pub(super) const PREFILL_CHUNK: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -1264,36 +1264,46 @@ impl<'a> Qwen3Next<'a> {
         // Causal attention for every (token, head) pair in parallel.
         let group = c.n_head / c.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut out = vec![0.0; n * q_dim];
         let (k_cache, v_cache) = (&*k_cache, &*v_cache);
-        let work = n * c.n_head * (pos + n) * hd * 2;
-        par_rows_by(&mut out, hd, work, |first, o| {
-            let mut scores = Vec::new();
-            let mut positions_buf = Vec::new();
-            for (i, o) in o.chunks_exact_mut(hd).enumerate() {
-                let (t, head) = ((first + i) / c.n_head, (first + i) % c.n_head);
-                let kv = (head / group) * hd;
-                let q = &q[t * q_dim + head * hd..][..hd];
-                let all = 0..pos + t + 1;
-                let positions: &mut dyn Iterator<Item = usize> = match &selection {
-                    Some(sel) => &mut sel[t].iter().copied(),
-                    None => &mut all.clone(),
-                };
-                scores.clear();
-                positions_buf.clear();
-                for p in positions {
-                    positions_buf.push(p);
-                    scores.push(dot(q, &k_cache[p * kv_dim + kv..][..hd]) * scale);
-                }
-                softmax(&mut scores);
-                o.fill(0.0);
-                for (&p, &w) in positions_buf.iter().zip(&scores) {
-                    for (o, &v) in o.iter_mut().zip(&v_cache[p * kv_dim + kv..][..hd]) {
-                        *o += w * v;
+        // The prompt's attention on the GPU; the indexer's sparse selection
+        // only on the CPU.
+        let shape = (c.n_head, c.n_head_kv, hd);
+        let gpu_out = match selection {
+            None => attention_gpu(&q, k_cache, v_cache, n, pos, shape, None, scale),
+            Some(_) => None,
+        };
+        let on_gpu = gpu_out.is_some();
+        let mut out = gpu_out.unwrap_or_else(|| vec![0.0; n * q_dim]);
+        if !on_gpu {
+            let work = n * c.n_head * (pos + n) * hd * 2;
+            par_rows_by(&mut out, hd, work, |first, o| {
+                let mut scores = Vec::new();
+                let mut positions_buf = Vec::new();
+                for (i, o) in o.chunks_exact_mut(hd).enumerate() {
+                    let (t, head) = ((first + i) / c.n_head, (first + i) % c.n_head);
+                    let kv = (head / group) * hd;
+                    let q = &q[t * q_dim + head * hd..][..hd];
+                    let all = 0..pos + t + 1;
+                    let positions: &mut dyn Iterator<Item = usize> = match &selection {
+                        Some(sel) => &mut sel[t].iter().copied(),
+                        None => &mut all.clone(),
+                    };
+                    scores.clear();
+                    positions_buf.clear();
+                    for p in positions {
+                        positions_buf.push(p);
+                        scores.push(dot(q, &k_cache[p * kv_dim + kv..][..hd]) * scale);
+                    }
+                    softmax(&mut scores);
+                    o.fill(0.0);
+                    for (&p, &w) in positions_buf.iter().zip(&scores) {
+                        for (o, &v) in o.iter_mut().zip(&v_cache[p * kv_dim + kv..][..hd]) {
+                            *o += w * v;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         for (o, g) in out.iter_mut().zip(&gate) {
             *o *= sigmoid(*g);
         }
@@ -1503,6 +1513,40 @@ pub(super) fn project(planned: GpuSlot, ms: &[QMat], x: &[f32], n: usize) -> Res
         }
     }
     project_cpu(ms, x, n)
+}
+
+/// The causal attention of `n` prompt tokens at positions `pos..` on the
+/// GPU, when the batch is large enough ([`crate::cuda::gpu_for_attention`]):
+/// queries `q` (n × n_head × head_dim) against the caches `k_cache`,
+/// `v_cache`, which hold positions 0..pos + n (n_head_kv × head_dim each).
+/// A query at p sees positions p + 1 - window ..= p with a window, else
+/// 0..=p. `None` → compute it on the CPU.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attention_gpu(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    n: usize,
+    pos: usize,
+    (n_head, n_head_kv, head_dim): (usize, usize, usize),
+    window: Option<usize>,
+    scale: f32,
+) -> Option<Vec<f32>> {
+    let gpu = crate::cuda::gpu_for_attention(n)?;
+    let kv_dim = n_head_kv * head_dim;
+    // The cache rows from the first one any of the tokens sees.
+    let first = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+    let shape = crate::cuda::PrefillAttn {
+        n_head,
+        n_head_kv,
+        head_dim,
+        q0: pos - first,
+        window: window.unwrap_or(0),
+        scale,
+    };
+    let rows = first * kv_dim..(pos + n) * kv_dim;
+    let (k, v) = (k_cache.get(rows.clone())?, v_cache.get(rows)?);
+    gpu.attention_prefill(q, k, v, n, &shape)
 }
 
 pub(super) fn take2(v: Vec<Vec<f32>>) -> [Vec<f32>; 2] {
