@@ -26,7 +26,7 @@ use crate::inference::qwen3next::{
 };
 use crate::inference::weights::Weights;
 use crate::model::gguf::{GgufFile, MetadataValue};
-use crate::model::qdot::dots_f32;
+use crate::model::qdot::{add_scaled_rows, dots_f32};
 use crate::model::split_gguf::{SplitModel, TensorRef};
 use crate::parallel::par_rows_by;
 use anyhow::{bail, ensure, Context, Result};
@@ -573,7 +573,7 @@ impl<'a> MuseGlimmer<'a> {
         let shape = (c.n_head, c.n_head_kv, hd);
         let window = sliding.then_some(c.window);
         let gpu_out = attention_gpu(&q, k_cache, v_cache, n, pos, shape, window, scale);
-        let mut out = gpu_out.unwrap_or_else(|| self.attend_cpu(il, &q, k_cache, v_cache, n, pos));
+        let mut out = gpu_out.unwrap_or_else(|| attend_cpu(c, il, &q, k_cache, v_cache, n, pos));
         let work = out.len() * 16;
         par_rows_by(&mut out, q_dim, work, |first, os| {
             for (o, g) in os.iter_mut().zip(&gate[first * q_dim..]) {
@@ -581,73 +581,6 @@ impl<'a> MuseGlimmer<'a> {
             }
         });
         Ok(project(l.gpu, &[l.wo], &out, n)?.remove(0))
-    }
-
-    /// Causal attention of `n` tokens at positions `pos..` of layer `il` on
-    /// the CPU: their queries `q` against the cache rows `k_cache`,
-    /// `v_cache` (which hold them already). n × q_dim, before the gate.
-    fn attend_cpu(
-        &self,
-        il: usize,
-        q: &[f32],
-        k_cache: &[f32],
-        v_cache: &[f32],
-        n: usize,
-        pos: usize,
-    ) -> Vec<f32> {
-        let c = &self.cfg;
-        let hd = c.head_dim;
-        let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
-        let sliding = c.swa[il];
-        let scale = 1.0 / (hd as f32).sqrt();
-        // A unit of work is `per` heads of one token that share a KV head,
-        // so each key and value is read once for all of them.
-        let group = c.n_head / c.n_head_kv;
-        let per = heads_per_unit(n, c.n_head, group, crate::parallel::cpu_threads());
-        let mut out = vec![0.0; n * q_dim];
-        let span = if sliding {
-            c.window.min(pos + n)
-        } else {
-            pos + n
-        };
-        let work = n * c.n_head * span * hd * 2;
-        par_rows_by(&mut out, per * hd, work, |first, o| {
-            let (mut scores, mut dots) = (Vec::new(), vec![0.0; per]);
-            for (i, o) in o.chunks_exact_mut(per * hd).enumerate() {
-                // Units are token-major: n_head / per of them per token.
-                let unit = first + i;
-                let (t, head) = (unit / (c.n_head / per), unit % (c.n_head / per) * per);
-                let kv = (head / group) * hd;
-                let qs = &q[t * q_dim + head * hd..][..per * hd];
-                let p = pos + t;
-                let from = if sliding {
-                    (p + 1).saturating_sub(c.window)
-                } else {
-                    0
-                };
-                // Scores head by head: `len` for each.
-                let len = p + 1 - from;
-                scores.clear();
-                scores.resize(per * len, 0.0);
-                for (j, s) in (from..=p).enumerate() {
-                    dots_f32(&k_cache[s * kv_dim + kv..][..hd], qs, &mut dots);
-                    for (g, d) in dots.iter().enumerate() {
-                        scores[g * len + j] = d * scale;
-                    }
-                }
-                scores.chunks_exact_mut(len).for_each(softmax);
-                o.fill(0.0);
-                for (j, s) in (from..=p).enumerate() {
-                    let v = &v_cache[s * kv_dim + kv..][..hd];
-                    for (o, w) in o.chunks_exact_mut(hd).zip(scores[j..].iter().step_by(len)) {
-                        for (o, &v) in o.iter_mut().zip(v) {
-                            *o += w * v;
-                        }
-                    }
-                }
-            }
-        });
-        out
     }
 
     /// The queries, keys, values and attention gates of `n` tokens (rows
@@ -684,6 +617,209 @@ fn heads_per_unit(n: usize, n_head: usize, group: usize, threads: usize) -> usiz
         per /= 2;
     }
     per
+}
+
+/// Causal attention of `n` tokens at positions `pos..` of layer `il` on
+/// the CPU: their queries `q` against the cache rows `k_cache`,
+/// `v_cache` (which hold them already). n × q_dim, before the gate.
+fn attend_cpu(
+    c: &Config,
+    il: usize,
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    n: usize,
+    pos: usize,
+) -> Vec<f32> {
+    // A unit of work is `per` heads of one token that share a KV head,
+    // so each key and value is read once for all of them.
+    let group = c.n_head / c.n_head_kv;
+    let per = heads_per_unit(n, c.n_head, group, crate::parallel::cpu_threads());
+    // Too few tokens to fill the threads with whole groups: split the
+    // positions instead when there are enough of them for two stretches.
+    let span = if c.swa[il] {
+        c.window.min(pos + n)
+    } else {
+        pos + n
+    };
+    if per < group && span >= 512 {
+        return attend_split(c, il, q, k_cache, v_cache, n, pos);
+    }
+    attend_units(c, il, q, k_cache, v_cache, n, pos, per)
+}
+
+/// [`attend_cpu`] with units of `per` heads of a token.
+#[allow(clippy::too_many_arguments)]
+fn attend_units(
+    c: &Config,
+    il: usize,
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    n: usize,
+    pos: usize,
+    per: usize,
+) -> Vec<f32> {
+    let hd = c.head_dim;
+    let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
+    let sliding = c.swa[il];
+    let scale = 1.0 / (hd as f32).sqrt();
+    let group = c.n_head / c.n_head_kv;
+    let mut out = vec![0.0; n * q_dim];
+    let span = if sliding {
+        c.window.min(pos + n)
+    } else {
+        pos + n
+    };
+    let work = n * c.n_head * span * hd * 2;
+    par_rows_by(&mut out, per * hd, work, |first, o| {
+        let (mut scores, mut dots) = (Vec::new(), vec![0.0; per]);
+        for (i, o) in o.chunks_exact_mut(per * hd).enumerate() {
+            // Units are token-major: n_head / per of them per token.
+            let unit = first + i;
+            let (t, head) = (unit / (c.n_head / per), unit % (c.n_head / per) * per);
+            let kv = (head / group) * hd;
+            let qs = &q[t * q_dim + head * hd..][..per * hd];
+            let p = pos + t;
+            let from = if sliding {
+                (p + 1).saturating_sub(c.window)
+            } else {
+                0
+            };
+            // Scores head by head: `len` for each.
+            let len = p + 1 - from;
+            scores.clear();
+            scores.resize(per * len, 0.0);
+            for (j, s) in (from..=p).enumerate() {
+                dots_f32(&k_cache[s * kv_dim + kv..][..hd], qs, &mut dots);
+                for (g, d) in dots.iter().enumerate() {
+                    scores[g * len + j] = d * scale;
+                }
+            }
+            scores.chunks_exact_mut(len).for_each(softmax);
+            o.fill(0.0);
+            for (j, s) in (from..=p).enumerate() {
+                let v = &v_cache[s * kv_dim + kv..][..hd];
+                for (o, w) in o.chunks_exact_mut(hd).zip(scores[j..].iter().step_by(len)) {
+                    for (o, &v) in o.iter_mut().zip(v) {
+                        *o += w * v;
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
+/// [`attend_cpu`] for a few tokens (a generated one, or a draft's
+/// check): too few tokens × KV heads to keep the threads busy, so the
+/// positions a token sees are split into stretches as well, each unit of
+/// work being one stretch for all the heads that share a KV head (so
+/// each key and value is read once). Each unit keeps its softmax's max
+/// and sum, and the units of a token's head are merged after, as
+/// flash-decoding does.
+fn attend_split(
+    c: &Config,
+    il: usize,
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    n: usize,
+    pos: usize,
+) -> Vec<f32> {
+    let hd = c.head_dim;
+    let (q_dim, kv_dim, nkv) = (c.q_dim(), c.kv_dim(), c.n_head_kv);
+    let group = c.n_head / nkv;
+    let sliding = c.swa[il];
+    let scale = 1.0 / (hd as f32).sqrt();
+    let seen = |t: usize| {
+        let p = pos + t;
+        let from = if sliding {
+            (p + 1).saturating_sub(c.window)
+        } else {
+            0
+        };
+        from..p + 1
+    };
+    let span = seen(n - 1).len();
+    // Enough units for the threads, of 256 positions or more each: waking
+    // the threads for less costs more than it saves.
+    let threads = crate::parallel::cpu_threads();
+    let parts = (4 * threads)
+        .div_ceil(n * nkv)
+        .min(span.div_ceil(256))
+        .max(1);
+    // A unit's result: each head's max and sum, then its weighted values.
+    let width = group * (hd + 2);
+    let mut part = vec![0.0f32; n * nkv * parts * width];
+    let work = n * c.n_head * span * hd * 2;
+    // A few heavy units: `par_items`, which gives a thread as little as one.
+    crate::parallel::par_items(&mut part, width, work, |first, rows| {
+        let mut scores = Vec::new();
+        for (i, row) in rows.chunks_exact_mut(width).enumerate() {
+            let unit = first + i;
+            let (t, kvh, j) = (unit / (nkv * parts), unit / parts % nkv, unit % parts);
+            let all = seen(t);
+            let a = all.start + all.len() * j / parts;
+            let b = all.start + all.len() * (j + 1) / parts;
+            let (m, rest) = row.split_at_mut(group);
+            let (l, o) = rest.split_at_mut(group);
+            if a == b {
+                m.fill(f32::NEG_INFINITY);
+                continue;
+            }
+            let len = b - a;
+            let kv = kvh * hd;
+            let qs = &q[t * q_dim + kvh * group * hd..][..group * hd];
+            // Scores position-major: the heads' weights of a position are
+            // together, for the weighted sum of its value.
+            scores.clear();
+            scores.resize(group * len, 0.0);
+            for (sc, s) in scores.chunks_exact_mut(group).zip(a..b) {
+                dots_f32(&k_cache[s * kv_dim + kv..][..hd], qs, sc);
+            }
+            m.fill(f32::NEG_INFINITY);
+            for sc in scores.chunks_exact_mut(group) {
+                for (m, v) in m.iter_mut().zip(sc.iter_mut()) {
+                    *v *= scale;
+                    *m = m.max(*v);
+                }
+            }
+            l.fill(0.0);
+            for sc in scores.chunks_exact_mut(group) {
+                for ((v, m), l) in sc.iter_mut().zip(&*m).zip(l.iter_mut()) {
+                    *v = (*v - m).exp();
+                    *l += *v;
+                }
+            }
+            for (sc, s) in scores.chunks_exact(group).zip(a..b) {
+                add_scaled_rows(o, sc, &v_cache[s * kv_dim + kv..][..hd]);
+            }
+        }
+    });
+    let mut out = vec![0.0; n * q_dim];
+    for (unit, o) in out.chunks_exact_mut(group * hd).enumerate() {
+        let units = &part[unit * parts * width..][..parts * width];
+        for (g, o) in o.chunks_exact_mut(hd).enumerate() {
+            let max = units
+                .chunks_exact(width)
+                .map(|u| u[g])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0;
+            for u in units.chunks_exact(width) {
+                let f = (u[g] - max).exp();
+                if f == 0.0 {
+                    continue;
+                }
+                sum += u[group + g] * f;
+                for (o, v) in o.iter_mut().zip(&u[2 * group + g * hd..][..hd]) {
+                    *o += v * f;
+                }
+            }
+            o.iter_mut().for_each(|o| *o /= sum);
+        }
+    }
+    out
 }
 
 /// Cosine and sine of each rotated pair's angle at `pos`.
@@ -1034,6 +1170,79 @@ mod tests {
             }
         }
         assert_close(&batched, &stepped);
+    }
+
+    /// Muse Glimmer 1.5's attention shape, layer 0 full and layer 1 sliding.
+    fn attention_config(window: usize) -> Config {
+        let mut c = tiny_config();
+        c.n_head = 32;
+        c.n_head_kv = 2;
+        c.head_dim = 128;
+        c.swa = vec![false, true];
+        c.window = window;
+        c
+    }
+
+    /// Queries, keys and values for `n` tokens after `pos` cached rows.
+    fn attention_inputs(c: &Config, n: usize, pos: usize) -> [Vec<f32>; 3] {
+        let data = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+            (0..len as u64).map(|i| pseudo(i, seed) * scale).collect()
+        };
+        [
+            data(n * c.q_dim(), 3, 6.0),
+            data((pos + n) * c.kv_dim(), 1, 4.0),
+            data((pos + n) * c.kv_dim(), 2, 1.0),
+        ]
+    }
+
+    #[test]
+    fn test_split_attention_matches_units() {
+        let c = attention_config(300);
+        let group = c.n_head / c.n_head_kv;
+        // Full and sliding layers; one stretch and many; a window shorter
+        // and longer than what is cached; several tokens.
+        for (il, pos, n) in [
+            (0, 0, 1),
+            (0, 40, 1),
+            (0, 1000, 1),
+            (1, 1000, 1),
+            (1, 100, 1),
+            (0, 700, 3),
+            (1, 10, 2),
+        ] {
+            let [q, k, v] = attention_inputs(&c, n, pos);
+            let split = attend_split(&c, il, &q, &k, &v, n, pos);
+            let units = attend_units(&c, il, &q, &k, &v, n, pos, group);
+            let worst = split
+                .iter()
+                .zip(&units)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(worst < 1e-5, "layer {il}, pos {pos}, n {n}: off by {worst}");
+        }
+    }
+
+    /// Time a generated token's attention at a 5000-token context:
+    /// `cargo test --release bench_decode_attention -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_decode_attention() {
+        let c = attention_config(512);
+        let pos = 5000;
+        let [q, k, v] = attention_inputs(&c, 1, pos);
+        let time = |f: &dyn Fn() -> Vec<f32>| {
+            f();
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                std::hint::black_box(f());
+            }
+            t.elapsed().as_secs_f64() / 50.0 * 1e3
+        };
+        for il in [0, 1] {
+            let units = time(&|| attend_units(&c, il, &q, &k, &v, 1, pos, 1));
+            let split = time(&|| attend_split(&c, il, &q, &k, &v, 1, pos));
+            println!("layer {il}: heads as units {units:.3} ms, split positions {split:.3} ms");
+        }
     }
 
     #[test]
