@@ -145,7 +145,8 @@ cargo build --release --features cuda
 | `SSD_LLM_CUDA_DEVICE=N[,N…]` | Use these GPUs, in this order, e.g. `1` or `1,0` (default: all, most free VRAM first) |
 | `SSD_LLM_CUDA_VRAM_MB=N[,N…]` | Limit each GPU's weight cache to N MiB, or give one number per GPU in the order above (default: free VRAM minus 1 GiB) |
 | `SSD_LLM_GPU_LAYERS=N` | Run at most the first N layers on the GPU (`--gpu-layers` overrides it) |
-| `SSD_LLM_TENSOR_CORES=0` | Don't use the tensor-core kernels (GPUs of compute capability 8.0 and later) for prompts of 64 tokens or more |
+| `SSD_LLM_TENSOR_CORES=0` | Don't use the tensor-core kernels (GPUs of compute capability 8.0 and later) for prompts: neither the matrix products of 64 tokens or more nor attention |
+| `SSD_LLM_TC_ATTENTION=0` | Compute a prompt's attention with the float kernels instead of on the tensor cores, keeping them for the matrix products |
 | `SSD_LLM_GPU_BATCH=N` | Batches of at least N tokens (default 32) run the CPU layers' projections on the GPU, copying their weights per call; `0` turns this off |
 | `SSD_LLM_HOT_EXPERTS=auto\|N` | Qwen3-Next MoE models: keep up to N often-used experts per layer in VRAM (`auto`: as many as fit). Off by default and with `0`; see below |
 

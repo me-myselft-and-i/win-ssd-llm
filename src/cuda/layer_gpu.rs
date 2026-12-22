@@ -82,7 +82,9 @@ impl CudaGpu {
         }
         // The attention kernel takes this head size (checked once for all
         // the sub-batches: only the grid depends on their size).
-        prefill_launch(n, a)?;
+        if !prefill_heads_ok(a) {
+            return None;
+        }
         let mut ms: Vec<QMatrix> = l.proj.to_vec();
         ms.push(l.wo);
         ms.extend([*gate, *up, *down]);
@@ -277,10 +279,11 @@ impl Inner {
                 q0: a.q0 + t0,
                 ..*a
             };
-            let (at, apb, cfg) = prefill_launch(nt, &sub).expect("checked by `muse_layer`");
+            let (f, apb, cfg) =
+                prefill_launch(self, nt, &sub, true).expect("checked by `muse_layer`");
             let [n_i, nh_i, nkv_i, q0_i, win_i, apb_i] =
                 [nt, nh, nkv, sub.q0, sub.window, apb].map(|v| v as i32);
-            let mut b = s.launch_builder(&self.attn_prefill[at]);
+            let mut b = s.launch_builder(f);
             b.arg(&qd)
                 .arg(&kc)
                 .arg(&vc)
@@ -466,10 +469,21 @@ mod tests {
     /// The whole layer in one call gives what its steps give, each run on
     /// the GPU as before with the norms, RoPE and gate on the CPU: fused and
     /// separate projections, cache rows before the tokens, a sliding window
-    /// with RoPE, and more tokens than one sub-batch.
+    /// with RoPE, and more tokens than one sub-batch. With the float
+    /// attention kernels the steps' numbers must agree closely; with the
+    /// tensor-core ones, which round q, k and v to halves, an input that
+    /// differs from the steps' in its last bits can round to the other
+    /// half, so only the looser per-token bound holds.
     #[test]
     fn test_cuda_muse_layer_matches_steps() {
         let Some(g) = CudaGpu::global() else { return };
+        g.set_tc_attention(false);
+        muse_layer_matches_steps(g, true);
+        g.set_tc_attention(true);
+        muse_layer_matches_steps(g, false);
+    }
+
+    fn muse_layer_matches_steps(g: &CudaGpu, exact: bool) {
         let (e, nh, nkv, hd, n_ff) = (512, 4, 2, 64, 768);
         let (q_dim, kv_dim) = (nh * hd, nkv * hd);
         let qm = |rows, cols, dtype, seed| {
@@ -625,7 +639,10 @@ mod tests {
                     );
                     odd += usize::from(worst > 2e-4 * scale);
                 }
-                assert!(odd <= 1 + n / 20, "{what}: {odd} of {n} tokens off");
+                assert!(
+                    !exact || odd <= 1 + n / 20,
+                    "{what}: {odd} of {n} tokens off"
+                );
             };
             close(&k, &kw[q0 * kv_dim..], "keys");
             close(&v, &vw[q0 * kv_dim..], "values");

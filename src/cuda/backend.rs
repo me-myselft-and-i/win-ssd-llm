@@ -438,6 +438,12 @@ struct Inner {
     /// A prompt's causal attention (`attn_prefill_*`), in the order of
     /// [`PREFILL_HEADS`].
     attn_prefill: [CudaFunction; 3],
+    /// The same on tensor cores (`attn_prefill_tc_*`), in the order of
+    /// [`PREFILL_TC_HEADS`]; `None` on GPUs without them.
+    attn_prefill_tc: Option<[CudaFunction; 2]>,
+    /// Whether a prompt's attention uses `attn_prefill_tc` where it can:
+    /// off with `SSD_LLM_TC_ATTENTION=0`.
+    attn_tc: bool,
     /// The kernels only a whole prompt layer uses (see `layer_gpu.rs`).
     layer_k: LayerKernels,
     cache: WeightCache<DevWeight>,
@@ -753,6 +759,14 @@ impl CudaGpu {
         }
     }
 
+    /// Turn the tensor-core prompt attention on or off (tests).
+    #[cfg(test)]
+    fn set_tc_attention(&self, on: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.attn_tc = on;
+        }
+    }
+
     /// Bytes the weight cache can still take without evicting anything.
     pub fn cache_room(&self) -> usize {
         self.inner
@@ -964,12 +978,42 @@ impl Inner {
 const PREFILL_HEADS: [(usize, usize); 3] = [(64, 4), (128, 4), (256, 1)];
 /// Warps of an `attn_prefill_*` block (`PA_THREADS` / 32).
 const PA_WARPS: usize = 8;
+/// The head dimensions of the `attn_prefill_tc_*` kernels.
+const PREFILL_TC_HEADS: [usize; 2] = [64, 128];
+/// Warps of an `attn_prefill_tc_*` block (`TA_WARPS`), 16 query rows each.
+const TA_WARPS: usize = 4;
 
-/// The launch of a prompt's attention: kernel index into
-/// [`PREFILL_HEADS`], query heads per block (apb), and the grid.
-fn prefill_launch(n: usize, a: &PrefillAttn) -> Option<(usize, usize, LaunchConfig)> {
+/// Whether a prompt's attention with these heads runs on the GPU.
+fn prefill_heads_ok(a: &PrefillAttn) -> bool {
+    PREFILL_HEADS.iter().any(|&(hd, _)| hd == a.head_dim)
+}
+
+/// The launch of a prompt's attention: the kernel (on tensor cores when
+/// `tc` and the GPU and head size allow), query heads per block (apb), and
+/// the grid.
+fn prefill_launch<'a>(
+    g: &'a Inner,
+    n: usize,
+    a: &PrefillAttn,
+    tc: bool,
+) -> Option<(&'a CudaFunction, usize, LaunchConfig)> {
     let at = PREFILL_HEADS.iter().position(|&(hd, _)| hd == a.head_dim)?;
-    let rows = PA_WARPS * PREFILL_HEADS[at].1;
+    let tck = g
+        .attn_prefill_tc
+        .as_ref()
+        .filter(|_| tc && g.attn_tc)
+        .and_then(|k| {
+            let i = PREFILL_TC_HEADS.iter().position(|&hd| hd == a.head_dim)?;
+            Some(&k[i])
+        });
+    let (f, rows, warps) = match tck {
+        Some(f) => (f, 16 * TA_WARPS, TA_WARPS),
+        None => (
+            &g.attn_prefill[at],
+            PA_WARPS * PREFILL_HEADS[at].1,
+            PA_WARPS,
+        ),
+    };
     // Heads of one KV head's group per block: the largest power of two
     // dividing the group, so that it divides the block's rows too.
     let group = a.n_head / a.n_head_kv;
@@ -978,10 +1022,10 @@ fn prefill_launch(n: usize, a: &PrefillAttn) -> Option<(usize, usize, LaunchConf
         .find(|p| group.is_multiple_of(*p))?;
     let cfg = LaunchConfig {
         grid_dim: (n.div_ceil(rows / apb) as u32, (a.n_head / apb) as u32, 1),
-        block_dim: (32 * PA_WARPS as u32, 1, 1),
+        block_dim: (32 * warps as u32, 1, 1),
         shared_mem_bytes: 0,
     };
-    Some((at, apb, cfg))
+    Some((f, apb, cfg))
 }
 
 impl CudaGpu {
@@ -999,6 +1043,19 @@ impl CudaGpu {
         n: usize,
         a: &PrefillAttn,
     ) -> Option<Vec<f32>> {
+        self.attention_prefill_with(q, k, v, n, a, true)
+    }
+
+    /// [`Self::attention_prefill`], on tensor cores only if `tc`.
+    fn attention_prefill_with(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        n: usize,
+        a: &PrefillAttn,
+        tc: bool,
+    ) -> Option<Vec<f32>> {
         let (hd, nh, nkv) = (a.head_dim, a.n_head, a.n_head_kv);
         let (q_dim, kv_dim) = (nh * hd, nkv * hd);
         if n == 0
@@ -1011,10 +1068,13 @@ impl CudaGpu {
         {
             return None;
         }
-        let (at, apb, cfg) = prefill_launch(n, a)?;
-        let [n_i, nh_i, nkv_i, q0_i, win_i, apb_i] =
-            [n, nh, nkv, a.q0, a.window, apb].map(|x| x as i32);
+        if !prefill_heads_ok(a) {
+            return None;
+        }
         self.run(|g| {
+            let (f, apb, cfg) = prefill_launch(g, n, a, tc).expect("checked above");
+            let [n_i, nh_i, nkv_i, q0_i, win_i, apb_i] =
+                [n, nh, nkv, a.q0, a.window, apb].map(|x| x as i32);
             let (qd, kd, vd) = (
                 g.stream.clone_htod(q)?,
                 g.stream.clone_htod(k)?,
@@ -1022,7 +1082,7 @@ impl CudaGpu {
             );
             // SAFETY: the kernel writes every element.
             let mut out = unsafe { g.stream.alloc::<f32>(q.len()) }?;
-            let mut b = g.stream.launch_builder(&g.attn_prefill[at]);
+            let mut b = g.stream.launch_builder(f);
             b.arg(&qd)
                 .arg(&kd)
                 .arg(&vd)
@@ -2948,6 +3008,11 @@ fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> 
         load("attn_prefill_128")?,
         load("attn_prefill_256")?,
     ];
+    let attn_prefill_tc = if tensor_cores(cc) {
+        Some([load("attn_prefill_tc_64")?, load("attn_prefill_tc_128")?])
+    } else {
+        None
+    };
     let layer_k = LayerKernels {
         head_norm_rope: load("head_norm_rope")?,
         sigmoid_mul: load("sigmoid_mul")?,
@@ -3014,6 +3079,8 @@ fn init_device(ctx: Arc<CudaContext>, budget: usize) -> Result<CudaGpu, String> 
             rms_norm_q8,
             silu_mul_q8,
             attn_prefill,
+            attn_prefill_tc,
+            attn_tc: std::env::var("SSD_LLM_TC_ATTENTION").map_or(true, |v| v.trim() != "0"),
             layer_k,
             cache: WeightCache::new(budget),
             rejected: HashSet::new(),
@@ -3578,7 +3645,10 @@ mod tests {
 
     /// A prompt's attention on the GPU against the CPU: heads that fill a
     /// block or not (groups of 16 and 3), head sizes 64 to 256, a cache
-    /// before the prompt, and a sliding window shorter than the prompt.
+    /// before the prompt, sliding windows shorter than the prompt, and
+    /// prompts that leave a partial key tile or span several. The float
+    /// kernels must agree to 1e-4; the tensor-core ones, whose inputs are
+    /// rounded to halves (11 bits), to a small fraction of the values.
     #[test]
     fn test_cuda_attention_prefill_matches_cpu() {
         let Some(g) = gpu() else { return };
@@ -3590,6 +3660,9 @@ mod tests {
             (8, 4, 256, 5, 33, 0),
             (32, 2, 128, 90, 70, 64),
             (4, 1, 64, 0, 45, 16),
+            (32, 2, 128, 300, 200, 0),
+            (32, 2, 128, 1000, 130, 512),
+            (16, 16, 64, 7, 150, 0),
         ] {
             let a = PrefillAttn {
                 n_head: nh,
@@ -3604,12 +3677,25 @@ mod tests {
             // Scaled up so the softmax is far from uniform.
             let k: Vec<f32> = data(rows * nkv * hd, 2).iter().map(|x| x * 8.0).collect();
             let v = data(rows * nkv * hd, 3);
-            let got = g.attention_prefill(&q, &k, &v, n, &a).expect("ran on GPU");
             let want = attention_prefill_cpu(&q, &k, &v, n, &a);
             let what = format!("{nh}/{nkv} heads of {hd}, {q0}+{n} rows, window {window}");
+            let got = g
+                .attention_prefill_with(&q, &k, &v, n, &a, false)
+                .expect("ran on GPU");
             for (i, (x, y)) in got.iter().zip(&want).enumerate() {
                 assert!((x - y).abs() <= 1e-4, "{what}: at {i}: gpu {x} cpu {y}");
             }
+            let got = g.attention_prefill(&q, &k, &v, n, &a).expect("ran on GPU");
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let mut worst = 0.0f32;
+            for (i, (x, y)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (x - y).abs() <= 2e-3 * scale,
+                    "{what}, tensor cores: at {i}: gpu {x} cpu {y}"
+                );
+                worst = worst.max((x - y).abs());
+            }
+            eprintln!("{what}: tensor cores off by at most {worst} (values up to {scale})");
         }
         // Shapes the kernel doesn't take.
         let a = PrefillAttn {
@@ -3625,10 +3711,17 @@ mod tests {
     }
 
     /// Time of a prompt's attention: 512 tokens after 1024 cached, Muse
-    /// Glimmer's heads (32 of 128 sharing 2), with copies and without.
+    /// Glimmer's heads (32 of 128 sharing 2), with copies and without, on
+    /// tensor cores and not.
     #[test]
     #[ignore]
     fn bench_attention_prefill() {
+        for tc in [false, true] {
+            bench_attention_prefill_with(tc);
+        }
+    }
+
+    fn bench_attention_prefill_with(tc: bool) {
         let Some(g) = gpu() else { return };
         let (nh, nkv, hd, q0, n) = (32, 2, 128, 1024, 512);
         let a = PrefillAttn {
@@ -3642,10 +3735,12 @@ mod tests {
         let q = data(n * nh * hd, 1);
         let k = data((q0 + n) * nkv * hd, 2);
         let v = data((q0 + n) * nkv * hd, 3);
-        g.attention_prefill(&q, &k, &v, n, &a).expect("ran on GPU");
+        g.attention_prefill_with(&q, &k, &v, n, &a, tc)
+            .expect("ran on GPU");
         let t = std::time::Instant::now();
         for _ in 0..5 {
-            g.attention_prefill(&q, &k, &v, n, &a).expect("ran on GPU");
+            g.attention_prefill_with(&q, &k, &v, n, &a, tc)
+                .expect("ran on GPU");
         }
         let all = t.elapsed().as_secs_f64() * 1e3 / 5.0;
         let kernel = g
@@ -3656,10 +3751,11 @@ mod tests {
                     gi.stream.clone_htod(&v)?,
                 );
                 let mut out = gi.stream.alloc_zeros::<f32>(q.len())?;
-                let (at, apb, cfg) = prefill_launch(n, &a).expect("a kernel for these heads");
+                let (f, apb, cfg) =
+                    prefill_launch(gi, n, &a, tc).expect("a kernel for these heads");
                 let ints = [n, nh, nkv, q0, 0, apb].map(|x| x as i32);
                 let launch = |out: &mut CudaSlice<f32>| -> Result<(), DriverError> {
-                    let mut b = gi.stream.launch_builder(&gi.attn_prefill[at]);
+                    let mut b = gi.stream.launch_builder(f);
                     b.arg(&qd).arg(&kd).arg(&vd).arg(out);
                     for i in &ints[..5] {
                         b.arg(i);
@@ -3680,7 +3776,8 @@ mod tests {
             })
             .expect("ran on GPU");
         eprintln!(
-            "attention {n} tokens after {q0}: {all:.2} ms with copies, kernel {kernel:.2} ms"
+            "attention {n} tokens after {q0} (tensor cores: {tc}): {all:.2} ms with copies, \
+             kernel {kernel:.2} ms"
         );
     }
 
